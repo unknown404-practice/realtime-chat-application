@@ -34,18 +34,40 @@ export function SocketProvider({ children }) {
     });
 
     const onConnect = () => setConnectionStatus('connected');
-    const onDisconnect = () => setConnectionStatus('reconnecting');
-    const onConnectError = () => setConnectionStatus('reconnecting');
-    const onPresenceState = ({ onlineUserIds: ids }) => {
-      setOnlineUserIds(new Set(ids || []));
+    const onDisconnect = () => {
+      setConnectionStatus('reconnecting');
+      setOnlineUserIds(new Set());
     };
-    const onPresenceUpdate = ({ userId, isOnline }) => {
+    const onConnectError = () => {
+      setConnectionStatus('reconnecting');
+      setOnlineUserIds(new Set());
+    };
+    const onPresenceState = ({ onlineUserIds: ids } = {}) => {
+      setOnlineUserIds(new Set((ids || []).map((id) => String(id))));
+    };
+    const onPresenceUpdate = ({ userId, isOnline } = {}) => {
+      if (!userId) return;
+      const uid = String(userId);
       setOnlineUserIds((prev) => {
         const next = new Set(prev);
-        if (isOnline) next.add(userId);
-        else next.delete(userId);
+        if (isOnline) next.add(uid);
+        else next.delete(uid);
         return next;
       });
+    };
+
+    const syncPresenceIfVisible = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      if (instance.connected) {
+        instance.emit('presence:sync');
+      } else {
+        instance.connect();
+      }
+    };
+
+    const onBrowserOffline = () => {
+      setConnectionStatus('reconnecting');
+      setOnlineUserIds(new Set());
     };
 
     instance.on('connect', onConnect);
@@ -53,6 +75,13 @@ export function SocketProvider({ children }) {
     instance.on('connect_error', onConnectError);
     instance.on('presence:state', onPresenceState);
     instance.on('presence:update', onPresenceUpdate);
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', syncPresenceIfVisible);
+    }
+    if (typeof window !== 'undefined') {
+      window.addEventListener('online', syncPresenceIfVisible);
+      window.addEventListener('offline', onBrowserOffline);
+    }
 
     setSocket(instance);
 
@@ -62,6 +91,13 @@ export function SocketProvider({ children }) {
       instance.off('connect_error', onConnectError);
       instance.off('presence:state', onPresenceState);
       instance.off('presence:update', onPresenceUpdate);
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', syncPresenceIfVisible);
+      }
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('online', syncPresenceIfVisible);
+        window.removeEventListener('offline', onBrowserOffline);
+      }
       instance.disconnect();
       setSocket(null);
     };

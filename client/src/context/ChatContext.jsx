@@ -5,6 +5,7 @@ import { useAuth } from './AuthContext.jsx';
 import { useSocket } from './SocketContext.jsx';
 
 const ChatContext = createContext(null);
+const TYPING_STALE_MS = 6000;
 
 function mergeUniqueMessages(existing = [], incoming = [], prepend = false) {
   const byId = new Map();
@@ -38,8 +39,55 @@ export function ChatProvider({ children }) {
   const [loadingOlder, setLoadingOlder] = useState(false);
 
   const [typingByConv, setTypingByConv] = useState({});
+  const typingTimersRef = useRef(new Map());
   const activeConvRef = useRef(null);
   activeConvRef.current = activeConversationId;
+
+  const clearTypingTimer = useCallback((cid, uid) => {
+    const key = `${cid}:${uid}`;
+    const timer = typingTimersRef.current.get(key);
+    if (timer) {
+      clearTimeout(timer);
+      typingTimersRef.current.delete(key);
+    }
+  }, []);
+
+  const clearAllTypingTimers = useCallback(() => {
+    for (const timer of typingTimersRef.current.values()) {
+      clearTimeout(timer);
+    }
+    typingTimersRef.current.clear();
+  }, []);
+
+  const clearConvTypingTimers = useCallback((cid) => {
+    const prefix = `${cid}:`;
+    for (const [key, timer] of typingTimersRef.current.entries()) {
+      if (key.startsWith(prefix)) {
+        clearTimeout(timer);
+        typingTimersRef.current.delete(key);
+      }
+    }
+  }, []);
+
+  const clearUserTyping = useCallback(
+    (cid, uid) => {
+      clearTypingTimer(cid, uid);
+      setTypingByConv((prev) => {
+        const current = prev[cid];
+        if (!current || !(uid in current)) return prev;
+        const nextConv = { ...current };
+        delete nextConv[uid];
+        const next = { ...prev };
+        if (Object.keys(nextConv).length === 0) {
+          delete next[cid];
+        } else {
+          next[cid] = nextConv;
+        }
+        return next;
+      });
+    },
+    [clearTypingTimer]
+  );
 
   const fetchConversations = useCallback(async () => {
     if (!isAuthenticated) return;
@@ -57,6 +105,7 @@ export function ChatProvider({ children }) {
 
   useEffect(() => {
     if (!isAuthenticated) {
+      clearAllTypingTimers();
       setConversations([]);
       setActiveConversationId(null);
       setMessagesByConv({});
@@ -65,11 +114,15 @@ export function ChatProvider({ children }) {
       return;
     }
     fetchConversations();
-  }, [isAuthenticated, fetchConversations]);
+  }, [isAuthenticated, fetchConversations, clearAllTypingTimers]);
 
-  // Rejoin active room & reconcile on socket reconnect
+  // Rejoin active room & reconcile on socket reconnect; clear stale typing on disconnect
   useEffect(() => {
-    if (!socket || connectionStatus !== 'connected') return;
+    if (!socket || connectionStatus !== 'connected') {
+      clearAllTypingTimers();
+      setTypingByConv({});
+      return;
+    }
     fetchConversations();
     const activeId = activeConvRef.current;
     if (activeId) {
@@ -84,7 +137,7 @@ export function ChatProvider({ children }) {
         })
         .catch(() => {});
     }
-  }, [socket, connectionStatus, fetchConversations]);
+  }, [socket, connectionStatus, fetchConversations, clearAllTypingTimers]);
 
   // Socket listeners
   useEffect(() => {
@@ -92,18 +145,26 @@ export function ChatProvider({ children }) {
 
     const handleNewMessage = ({ message }) => {
       const cid = String(message.conversation);
+      const senderId = String(message.sender?._id || message.sender || '');
+      if (senderId) {
+        clearUserTyping(cid, senderId);
+      }
+
       setMessagesByConv((prev) => ({
         ...prev,
         [cid]: mergeUniqueMessages(prev[cid], [message]),
       }));
 
       // If user is currently viewing this conversation, mark it read
-      if (activeConvRef.current === cid && String(message.sender?._id || message.sender) !== String(user?._id)) {
+      if (String(activeConvRef.current) === cid && senderId !== String(user?._id)) {
         conversationsApi.markRead(cid).catch(() => {});
       }
     };
 
     const handleConversationUpdated = ({ conversationId, lastMessage, lastActivityAt, senderId, conversation }) => {
+      if (conversationId && senderId && lastMessage) {
+        clearUserTyping(String(conversationId), String(senderId));
+      }
       setConversations((prev) => {
         const idx = prev.findIndex((c) => c._id === conversationId);
         if (idx === -1) {
@@ -146,6 +207,7 @@ export function ChatProvider({ children }) {
 
     const handleConversationDeleted = ({ conversationId }) => {
       const targetId = String(conversationId);
+      clearConvTypingTimers(targetId);
       setConversations((prev) => prev.filter((c) => String(c._id) !== targetId));
       setMessagesByConv((prev) => {
         if (!(targetId in prev)) return prev;
@@ -170,17 +232,51 @@ export function ChatProvider({ children }) {
       }
     };
 
-    const handleTypingUpdate = ({ conversationId, userId, name, isTyping }) => {
-      if (String(userId) === String(user?._id)) return;
+    const handleTypingUpdate = ({ conversationId, userId, name, isTyping } = {}) => {
+      if (!conversationId || !userId) return;
+      const cid = String(conversationId);
+      const uid = String(userId);
+      if (uid === String(user?._id)) return;
+
+      if (isTyping) {
+        clearTypingTimer(cid, uid);
+        const timer = setTimeout(() => {
+          clearUserTyping(cid, uid);
+        }, TYPING_STALE_MS);
+        typingTimersRef.current.set(`${cid}:${uid}`, timer);
+
+        setTypingByConv((prev) => {
+          const current = prev[cid] || {};
+          return {
+            ...prev,
+            [cid]: { ...current, [uid]: name || 'Someone' },
+          };
+        });
+      } else {
+        clearUserTyping(cid, uid);
+      }
+    };
+
+    const handlePresenceUpdate = ({ userId, isOnline } = {}) => {
+      if (!userId || isOnline) return;
+      const uid = String(userId);
       setTypingByConv((prev) => {
-        const current = prev[conversationId] || {};
-        const next = { ...current };
-        if (isTyping) {
-          next[userId] = name;
-        } else {
-          delete next[userId];
+        let changed = false;
+        const next = {};
+        for (const [cid, usersMap] of Object.entries(prev)) {
+          if (usersMap && uid in usersMap) {
+            changed = true;
+            clearTypingTimer(cid, uid);
+            const rest = { ...usersMap };
+            delete rest[uid];
+            if (Object.keys(rest).length > 0) {
+              next[cid] = rest;
+            }
+          } else {
+            next[cid] = usersMap;
+          }
         }
-        return { ...prev, [conversationId]: next };
+        return changed ? next : prev;
       });
     };
 
@@ -190,6 +286,7 @@ export function ChatProvider({ children }) {
     socket.on('conversation:read', handleConversationRead);
     socket.on('conversation:deleted', handleConversationDeleted);
     socket.on('typing:update', handleTypingUpdate);
+    socket.on('presence:update', handlePresenceUpdate);
 
     return () => {
       socket.off('message:new', handleNewMessage);
@@ -198,8 +295,10 @@ export function ChatProvider({ children }) {
       socket.off('conversation:read', handleConversationRead);
       socket.off('conversation:deleted', handleConversationDeleted);
       socket.off('typing:update', handleTypingUpdate);
+      socket.off('presence:update', handlePresenceUpdate);
+      clearAllTypingTimers();
     };
-  }, [socket, user?._id, fetchConversations]);
+  }, [socket, user?._id, fetchConversations, clearTypingTimer, clearUserTyping, clearConvTypingTimers, clearAllTypingTimers]);
 
   const openConversation = useCallback(
     async (conversationId) => {
@@ -405,6 +504,7 @@ export function ChatProvider({ children }) {
         messagesLoading,
         messagesError,
         loadingOlder,
+        typingByConv,
         typingUsers: Object.values(typingByConv[activeConversationId] || {}),
         fetchConversations,
         openConversation,

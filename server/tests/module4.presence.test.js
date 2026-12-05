@@ -155,4 +155,215 @@ describe('Module 4: Presence, Typing & Unread Counts', () => {
       .set('Authorization', `Bearer ${userB.token}`);
     expect(listBAfter.body.conversations[0].unreadCount).toBe(0);
   });
+
+  it('delivers typing updates to conversation members even when not joined to conv room, and syncs presence via presence:sync', async () => {
+    const dm = await request(app)
+      .post('/api/conversations/direct')
+      .set('Authorization', `Bearer ${userA.token}`)
+      .send({ targetUserId: userB.user._id });
+    const convId = dm.body.conversation._id;
+
+    const sockA = await connectClient(userA.token);
+    const sockB = await connectClient(userB.token); // Intentionally NOT joining conv:${convId}
+    const sockC = await connectClient(userC.token);
+
+    try {
+      const bTyping = [];
+      const cTyping = [];
+      sockB.on('typing:update', (ev) => bTyping.push(ev));
+      sockC.on('typing:update', (ev) => cTyping.push(ev));
+
+      sockA.emit('typing:start', { conversationId: convId });
+      await new Promise((r) => setTimeout(r, 60));
+
+      expect(bTyping).toHaveLength(1);
+      expect(bTyping[0]).toMatchObject({ conversationId: convId, userId: userA.user._id, isTyping: true });
+      expect(cTyping).toHaveLength(0);
+
+      sockA.emit('typing:stop', { conversationId: convId });
+      await new Promise((r) => setTimeout(r, 60));
+      expect(bTyping).toHaveLength(2);
+      expect(bTyping[1].isTyping).toBe(false);
+
+      const syncRes = await new Promise((resolve) => sockB.emit('presence:sync', resolve));
+      expect(syncRes.ok).toBe(true);
+      expect(syncRes.onlineUserIds).toEqual(
+        expect.arrayContaining([userA.user._id, userB.user._id, userC.user._id])
+      );
+    } finally {
+      sockA.disconnect();
+      sockB.disconnect();
+      sockC.disconnect();
+    }
+  });
+
+  it('keeps typing active while another tab of the same user is still typing', async () => {
+    const dm = await request(app)
+      .post('/api/conversations/direct')
+      .set('Authorization', `Bearer ${userA.token}`)
+      .send({ targetUserId: userB.user._id });
+    const convId = dm.body.conversation._id;
+
+    const sockA1 = await connectClient(userA.token);
+    const sockA2 = await connectClient(userA.token);
+    const sockB = await connectClient(userB.token);
+
+    try {
+      const bTyping = [];
+      sockB.on('typing:update', (ev) => bTyping.push(ev));
+
+      sockA1.emit('typing:start', { conversationId: convId });
+      sockA2.emit('typing:start', { conversationId: convId });
+      await new Promise((r) => setTimeout(r, 60));
+
+      expect(bTyping.filter((e) => e.isTyping)).toHaveLength(1);
+
+      sockA1.disconnect();
+      await new Promise((r) => setTimeout(r, 60));
+      expect(bTyping.filter((e) => !e.isTyping)).toHaveLength(0);
+
+      sockA2.disconnect();
+      await new Promise((r) => setTimeout(r, 60));
+      expect(bTyping.filter((e) => !e.isTyping)).toHaveLength(1);
+    } finally {
+      sockA1.disconnect();
+      sockA2.disconnect();
+      sockB.disconnect();
+    }
+  });
+
+  it('auto-clears stale typing after typingTimeoutMs when client never sends typing:stop', async () => {
+    const dm = await request(app)
+      .post('/api/conversations/direct')
+      .set('Authorization', `Bearer ${userA.token}`)
+      .send({ targetUserId: userB.user._id });
+    const convId = dm.body.conversation._id;
+
+    const fastApp = createApp();
+    const fastHttp = http.createServer(fastApp);
+    const fastIo = attachSocketServer(fastHttp, fastApp, { typingTimeoutMs: 120 });
+    await new Promise((resolve) => fastHttp.listen(0, resolve));
+    const fastUrl = `http://127.0.0.1:${fastHttp.address().port}`;
+
+    const connectFast = (token) =>
+      new Promise((resolve, reject) => {
+        const c = ioc(fastUrl, { auth: { token }, transports: ['websocket'], forceNew: true });
+        c.on('connect', () => resolve(c));
+        c.on('connect_error', reject);
+      });
+
+    const sockA = await connectFast(userA.token);
+    const sockB = await connectFast(userB.token);
+
+    try {
+      const bTyping = [];
+      sockB.on('typing:update', (ev) => bTyping.push(ev));
+
+      sockA.emit('typing:start', { conversationId: convId });
+      await new Promise((r) => setTimeout(r, 50));
+      expect(bTyping).toHaveLength(1);
+      expect(bTyping[0].isTyping).toBe(true);
+
+      await new Promise((r) => setTimeout(r, 150));
+      expect(bTyping).toHaveLength(2);
+      expect(bTyping[1].isTyping).toBe(false);
+    } finally {
+      sockA.disconnect();
+      sockB.disconnect();
+      fastIo.close();
+      await new Promise((resolve) => fastHttp.close(resolve));
+    }
+  });
+
+  it('clears typing immediately on REST message send and cross-tab socket message:send', async () => {
+    const dm = await request(app)
+      .post('/api/conversations/direct')
+      .set('Authorization', `Bearer ${userA.token}`)
+      .send({ targetUserId: userB.user._id });
+    const convId = dm.body.conversation._id;
+
+    const sockA1 = await connectClient(userA.token);
+    const sockA2 = await connectClient(userA.token);
+    const sockB = await connectClient(userB.token); // Not joined to conv room
+
+    try {
+      const bTyping = [];
+      sockB.on('typing:update', (ev) => bTyping.push(ev));
+
+      // Tab 1 starts typing, REST sends a message -> typing cleared immediately
+      sockA1.emit('typing:start', { conversationId: convId });
+      await new Promise((r) => setTimeout(r, 50));
+      expect(bTyping.filter((e) => e.isTyping)).toHaveLength(1);
+
+      await request(app)
+        .post(`/api/conversations/${convId}/messages`)
+        .set('Authorization', `Bearer ${userA.token}`)
+        .send({ text: 'Sent via REST' });
+      await new Promise((r) => setTimeout(r, 50));
+      expect(bTyping.filter((e) => !e.isTyping)).toHaveLength(1);
+
+      // Tab 1 starts typing again, Tab 2 sends via socket -> typing cleared immediately
+      sockA1.emit('typing:start', { conversationId: convId });
+      await new Promise((r) => setTimeout(r, 50));
+      expect(bTyping.filter((e) => e.isTyping)).toHaveLength(2);
+
+      await new Promise((resolve) =>
+        sockA2.emit('message:send', { conversationId: convId, text: 'Sent from Tab 2' }, resolve)
+      );
+      await new Promise((r) => setTimeout(r, 50));
+      expect(bTyping.filter((e) => !e.isTyping)).toHaveLength(2);
+    } finally {
+      sockA1.disconnect();
+      sockA2.disconnect();
+      sockB.disconnect();
+    }
+  });
+
+  it('clears active typing timers when a conversation is deleted', async () => {
+    const dm = await request(app)
+      .post('/api/conversations/direct')
+      .set('Authorization', `Bearer ${userA.token}`)
+      .send({ targetUserId: userB.user._id });
+    const convId = dm.body.conversation._id;
+
+    const fastApp = createApp();
+    const fastHttp = http.createServer(fastApp);
+    const fastIo = attachSocketServer(fastHttp, fastApp, { typingTimeoutMs: 120 });
+    await new Promise((resolve) => fastHttp.listen(0, resolve));
+    const fastUrl = `http://127.0.0.1:${fastHttp.address().port}`;
+
+    const connectFast = (token) =>
+      new Promise((resolve, reject) => {
+        const c = ioc(fastUrl, { auth: { token }, transports: ['websocket'], forceNew: true });
+        c.on('connect', () => resolve(c));
+        c.on('connect_error', reject);
+      });
+
+    const sockA = await connectFast(userA.token);
+    const sockB = await connectFast(userB.token);
+
+    try {
+      const bTyping = [];
+      sockB.on('typing:update', (ev) => bTyping.push(ev));
+
+      sockA.emit('typing:start', { conversationId: convId });
+      await new Promise((r) => setTimeout(r, 50));
+      expect(bTyping).toHaveLength(1);
+
+      // Delete conversation via REST
+      const delRes = await request(fastApp)
+        .delete(`/api/conversations/${convId}`)
+        .set('Authorization', `Bearer ${userA.token}`);
+      expect(delRes.status).toBe(200);
+
+      // Wait past typingTimeoutMs: no stale typing:update(false) should fire
+      await new Promise((r) => setTimeout(r, 150));
+      expect(bTyping).toHaveLength(1);
+    } finally {
+      sockA.disconnect();
+      sockB.disconnect();
+      fastIo.close();
+      await new Promise((resolve) => fastHttp.close(resolve));
+    }
+  });
 });

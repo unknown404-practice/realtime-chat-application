@@ -25,10 +25,13 @@ function formatShortTime(iso) {
 
 export function getConversationDisplay(conv, currentUserId, onlineUserIds) {
   if (conv.type === 'group') {
+    const otherMembers = (conv.members || []).filter((m) => String(m._id) !== String(currentUserId));
+    const onlineCount = otherMembers.filter((m) => onlineUserIds.has(String(m._id))).length;
     return {
       title: conv.name || 'Group Chat',
       isGroup: true,
       isOnline: null,
+      onlineCount,
       avatarColor: '#C8B7FF',
     };
   }
@@ -37,6 +40,7 @@ export function getConversationDisplay(conv, currentUserId, onlineUserIds) {
     title: other?.name || 'Direct Chat',
     isGroup: false,
     isOnline: other ? onlineUserIds.has(String(other._id)) : false,
+    onlineCount: 0,
     avatarColor: other?.avatarColor || '#DFFF00',
   };
 }
@@ -49,6 +53,7 @@ export function ConversationList({ onOpenSearch, onOpenCreateGroup }) {
     convsLoading,
     convsError,
     activeConversationId,
+    typingByConv = {},
     openConversation,
     fetchConversations,
     deleteConversation,
@@ -233,6 +238,15 @@ export function ConversationList({ onOpenSearch, onOpenCreateGroup }) {
             const meta = getConversationDisplay(conv, user?._id, onlineUserIds);
             const active = conv._id === activeConversationId;
             const canDelete = canDeleteConversation(conv, user?._id);
+            const typingNames = Object.values(typingByConv[String(conv._id)] || {});
+            const typingLabel =
+              typingNames.length === 1
+                ? meta.isGroup
+                  ? `${typingNames[0]} is typing...`
+                  : 'typing...'
+                : typingNames.length > 1
+                  ? `${typingNames.length} typing...`
+                  : '';
             const preview = conv.lastMessage?.image
               ? conv.lastMessage.text
                 ? `[IMAGE] ${conv.lastMessage.text}`
@@ -297,13 +311,38 @@ export function ConversationList({ onOpenSearch, onOpenCreateGroup }) {
                   />
                   <div className="conv-item__body">
                     <div className="conv-item__row">
-                      <span className="conv-item__title">{meta.title}</span>
+                      <div className="conv-item__title-wrap">
+                        <span className="conv-item__title">{meta.title}</span>
+                        <span
+                          className={`conv-presence-pill ${
+                            meta.isGroup
+                              ? meta.onlineCount > 0
+                                ? 'conv-presence-pill--online'
+                                : 'conv-presence-pill--offline'
+                              : meta.isOnline
+                                ? 'conv-presence-pill--online'
+                                : 'conv-presence-pill--offline'
+                          }`}
+                        >
+                          {meta.isGroup
+                            ? `${meta.onlineCount} ONLINE`
+                            : meta.isOnline
+                              ? 'ONLINE'
+                              : 'OFFLINE'}
+                        </span>
+                      </div>
                       <span className="conv-item__time">
                         {formatShortTime(conv.lastActivityAt || conv.updatedAt)}
                       </span>
                     </div>
                     <div className="conv-item__row">
-                      <span className="conv-item__preview">{preview}</span>
+                      <span
+                        className={`conv-item__preview ${
+                          typingLabel ? 'conv-item__preview--typing' : ''
+                        }`}
+                      >
+                        {typingLabel || preview}
+                      </span>
                       {conv.unreadCount > 0 && (
                         <span className="conv-unread-badge" aria-label={`${conv.unreadCount} unread`}>
                           {conv.unreadCount}

@@ -151,12 +151,42 @@
   gap: 8px;
 }
 
+.conv-item__title-wrap {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1;
+}
+
 .conv-item__title {
   font-weight: 700;
   font-size: 0.95rem;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  min-width: 0;
+}
+
+.conv-presence-pill {
+  flex-shrink: 0;
+  font-family: var(--font-mono);
+  font-size: 0.62rem;
+  font-weight: 700;
+  line-height: 1;
+  padding: 2px 5px;
+  border: 1.5px solid var(--ink);
+  letter-spacing: 0.03em;
+}
+
+.conv-presence-pill--online {
+  background: var(--acid);
+  color: var(--ink);
+}
+
+.conv-presence-pill--offline {
+  background: var(--surface-alt);
+  color: var(--muted);
 }
 
 .conv-item__time {
@@ -173,6 +203,13 @@
   text-overflow: ellipsis;
   white-space: nowrap;
   margin-top: 2px;
+}
+
+.conv-item__preview--typing {
+  font-family: var(--font-mono);
+  font-size: 0.78rem;
+  font-weight: 700;
+  color: var(--cobalt);
 }
 
 .conv-unread-badge {

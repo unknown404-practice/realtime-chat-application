@@ -100,6 +100,11 @@ router.delete('/:conversationId', async (req, res, next) => {
   try {
     const result = await deleteConversation(req.params.conversationId, req.user._id);
 
+    const typingTracker = req.app.get('typingTracker');
+    if (typingTracker) {
+      typingTracker.clearConversationTyping(result.conversationId);
+    }
+
     const io = req.app.get('io');
     if (io) {
       for (const memberId of result.memberIds) {
@@ -159,6 +164,11 @@ router.post('/:conversationId/messages', async (req, res, next) => {
       text,
     });
 
+    const typingTracker = req.app.get('typingTracker');
+    if (typingTracker) {
+      typingTracker.clearUserTyping(conversation._id, req.user._id);
+    }
+
     const io = req.app.get('io');
     if (io) {
       io.to(`conv:${conversation._id}`).emit('message:new', { message });
@@ -202,6 +212,11 @@ router.post(
         text: req.body?.text || '',
         image,
       });
+
+      const typingTracker = req.app.get('typingTracker');
+      if (typingTracker) {
+        typingTracker.clearUserTyping(conversation._id, req.user._id);
+      }
 
       const io = req.app.get('io');
       if (io) {

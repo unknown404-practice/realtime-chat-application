@@ -30,6 +30,7 @@ export function Avatar({ name, color = '#DFFF00', isOnline = null, isGroup = fal
       {isOnline !== null && (
         <span
           title={isOnline ? 'Online' : 'Offline'}
+          data-status={isOnline ? 'online' : 'offline'}
           style={{
             position: 'absolute',
             bottom: -4,

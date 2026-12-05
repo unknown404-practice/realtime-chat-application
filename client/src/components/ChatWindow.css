@@ -67,9 +67,51 @@
 }
 
 .chat-header__sub {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 3px;
   font-family: var(--font-mono);
   font-size: 0.75rem;
   color: var(--muted);
+}
+
+.chat-status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-family: var(--font-mono);
+  font-size: 0.68rem;
+  font-weight: 700;
+  line-height: 1;
+  padding: 3px 7px;
+  border: 1.5px solid var(--ink);
+  letter-spacing: 0.03em;
+  white-space: nowrap;
+}
+
+.chat-status-pill--online {
+  background: var(--acid);
+  color: var(--ink);
+}
+
+.chat-status-pill--offline {
+  background: var(--surface-alt);
+  color: var(--muted);
+}
+
+.chat-status-pill--neutral {
+  background: var(--lilac);
+  color: var(--ink);
+}
+
+.chat-status-pill--typing {
+  background: var(--cobalt);
+  color: var(--cobalt-ink);
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .chat-messages {
@@ -216,6 +258,13 @@
   font-weight: 700;
   color: var(--cobalt);
   background: var(--paper);
+  display: flex;
+  align-items: center;
+}
+
+.chat-typing-bar--active {
+  background: var(--surface-alt);
+  border-top: 1.5px solid var(--ink);
 }
 
 .chat-composer-wrap {

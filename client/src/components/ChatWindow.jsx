@@ -21,7 +21,7 @@ function formatTimestamp(iso) {
 
 export function ChatWindow() {
   const { user } = useAuth();
-  const { socket, onlineUserIds } = useSocket();
+  const { socket, connectionStatus, onlineUserIds } = useSocket();
   const {
     activeConversation,
     activeConversationId,
@@ -54,6 +54,7 @@ export function ChatWindow() {
   const fileInputRef = useRef(null);
   const typingTimeoutRef = useRef(null);
   const isTypingRef = useRef(false);
+  const lastTypingEmitRef = useRef(0);
   const prevScrollHeightRef = useRef(0);
   const prependingRef = useRef(false);
 
@@ -68,7 +69,7 @@ export function ChatWindow() {
     return () => URL.revokeObjectURL(url);
   }, [selectedFile]);
 
-  // Reset composer state on conversation switch
+  // Reset composer state on conversation switch and stop typing in the previous conversation
   useEffect(() => {
     setSendError('');
     setSelectedFile(null);
@@ -77,8 +78,22 @@ export function ChatWindow() {
     setShowDeleteConfirm(false);
     setLightboxImage(null);
     isTypingRef.current = false;
+    lastTypingEmitRef.current = 0;
     if (typingTimeoutRef.current) clearTimeout(typingTimeoutRef.current);
-  }, [activeConversationId]);
+
+    const leavingConvId = activeConversationId;
+    return () => {
+      if (typingTimeoutRef.current) {
+        clearTimeout(typingTimeoutRef.current);
+        typingTimeoutRef.current = null;
+      }
+      if (isTypingRef.current && socket && socket.connected !== false && leavingConvId) {
+        socket.emit('typing:stop', { conversationId: leavingConvId });
+      }
+      isTypingRef.current = false;
+      lastTypingEmitRef.current = 0;
+    };
+  }, [socket, activeConversationId]);
 
   useEffect(() => {
     if (!lightboxImage) return;
@@ -103,27 +118,33 @@ export function ChatWindow() {
   }, [messages.length, activeConversationId]);
 
   const stopTyping = () => {
-    if (typingTimeoutRef.current) clearTimeout(typingTimeoutRef.current);
-    if (isTypingRef.current && socket && activeConversationId) {
-      socket.emit('typing:stop', { conversationId: activeConversationId });
-      isTypingRef.current = false;
+    if (typingTimeoutRef.current) {
+      clearTimeout(typingTimeoutRef.current);
+      typingTimeoutRef.current = null;
     }
+    if (isTypingRef.current && socket && socket.connected !== false && activeConversationId) {
+      socket.emit('typing:stop', { conversationId: activeConversationId });
+    }
+    isTypingRef.current = false;
+    lastTypingEmitRef.current = 0;
   };
 
   const handleTextChange = (e) => {
     const val = e.target.value;
     setText(val);
 
-    if (!socket || !activeConversationId) return;
+    if (!socket || connectionStatus !== 'connected' || !activeConversationId) return;
     if (val.trim().length > 0) {
-      if (!isTypingRef.current) {
+      const now = Date.now();
+      if (!isTypingRef.current || now - lastTypingEmitRef.current >= 2500) {
         socket.emit('typing:start', { conversationId: activeConversationId });
         isTypingRef.current = true;
+        lastTypingEmitRef.current = now;
       }
       if (typingTimeoutRef.current) clearTimeout(typingTimeoutRef.current);
       typingTimeoutRef.current = setTimeout(() => {
         stopTyping();
-      }, 2000);
+      }, 2200);
     } else {
       stopTyping();
     }
@@ -254,13 +275,33 @@ export function ChatWindow() {
           <div style={{ minWidth: 0 }}>
             <h2 className="chat-header__title">{meta.title}</h2>
             <div className="chat-header__sub">
-              {typingText
-                ? typingText
-                : meta.isGroup
-                  ? `${activeConversation.members?.length || 0} MEMBERS`
-                  : meta.isOnline
-                    ? 'ONLINE'
-                    : 'OFFLINE'}
+              {meta.isGroup ? (
+                <>
+                  <span className="chat-status-pill chat-status-pill--neutral">
+                    {activeConversation.members?.length || 0} MEMBERS
+                  </span>
+                  <span
+                    className={`chat-status-pill ${
+                      meta.onlineCount > 0 ? 'chat-status-pill--online' : 'chat-status-pill--offline'
+                    }`}
+                  >
+                    {meta.onlineCount} ONLINE
+                  </span>
+                </>
+              ) : (
+                <span
+                  className={`chat-status-pill ${
+                    meta.isOnline ? 'chat-status-pill--online' : 'chat-status-pill--offline'
+                  }`}
+                >
+                  {meta.isOnline ? 'ONLINE' : 'OFFLINE'}
+                </span>
+              )}
+              {typingText && (
+                <span className="chat-status-pill chat-status-pill--typing">
+                  {typingText}
+                </span>
+              )}
             </div>
           </div>
         </div>
@@ -375,7 +416,10 @@ export function ChatWindow() {
         )}
       </div>
 
-      <div className="chat-typing-bar" aria-live="polite">
+      <div
+        className={`chat-typing-bar ${typingText ? 'chat-typing-bar--active' : ''}`}
+        aria-live="polite"
+      >
         {typingText}
       </div>
 

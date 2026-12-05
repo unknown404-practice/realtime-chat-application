@@ -1,0 +1,17 @@
+{
+  "name": "BRUTALCHAT",
+  "short_name": "BRUTALCHAT",
+  "description": "Neo-Brutalist Real-Time Chat Application",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#F7F4EA",
+  "theme_color": "#171717",
+  "icons": [
+    {
+      "src": "/logo.jpg",
+      "sizes": "1024x1024",
+      "type": "image/jpeg",
+      "purpose": "any maskable"
+    }
+  ]
+}

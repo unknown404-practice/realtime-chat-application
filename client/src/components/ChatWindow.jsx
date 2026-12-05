@@ -1,0 +1,531 @@
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { ArrowLeft, ImagePlus, Send, Users, X, RefreshCw, Trash2 } from 'lucide-react';
+import { useAuth } from '../context/AuthContext.jsx';
+import { useSocket } from '../context/SocketContext.jsx';
+import { useChat } from '../context/ChatContext.jsx';
+import { Avatar } from './Avatar.jsx';
+import { canDeleteConversation, getConversationDisplay } from './ConversationList.jsx';
+import { GroupInfoModal } from './GroupModal.jsx';
+import { DeleteConversationModal } from './DeleteConversationModal.jsx';
+import './ChatWindow.css';
+
+const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
+const ALLOWED_IMAGE_TYPES = new Set(['image/jpeg', 'image/png', 'image/gif', 'image/webp']);
+
+function formatTimestamp(iso) {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+}
+
+export function ChatWindow() {
+  const { user } = useAuth();
+  const { socket, onlineUserIds } = useSocket();
+  const {
+    activeConversation,
+    activeConversationId,
+    messages,
+    pagination,
+    messagesLoading,
+    messagesError,
+    loadingOlder,
+    typingUsers,
+    openConversation,
+    loadOlderMessages,
+    sendTextMessage,
+    sendImageMessage,
+    addMembersToGroup,
+    deleteConversation,
+  } = useChat();
+
+  const [text, setText] = useState('');
+  const [sending, setSending] = useState(false);
+  const [sendError, setSendError] = useState('');
+  const [selectedFile, setSelectedFile] = useState(null);
+  const [previewUrl, setPreviewUrl] = useState('');
+  const [uploadProgress, setUploadProgress] = useState(0);
+  const [showGroupInfo, setShowGroupInfo] = useState(false);
+  const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
+  const [brokenImages, setBrokenImages] = useState(() => new Set());
+  const [lightboxImage, setLightboxImage] = useState(null);
+
+  const listRef = useRef(null);
+  const fileInputRef = useRef(null);
+  const typingTimeoutRef = useRef(null);
+  const isTypingRef = useRef(false);
+  const prevScrollHeightRef = useRef(0);
+  const prependingRef = useRef(false);
+
+  // Clean up object URL for image preview
+  useEffect(() => {
+    if (!selectedFile) {
+      setPreviewUrl('');
+      return;
+    }
+    const url = URL.createObjectURL(selectedFile);
+    setPreviewUrl(url);
+    return () => URL.revokeObjectURL(url);
+  }, [selectedFile]);
+
+  // Reset composer state on conversation switch
+  useEffect(() => {
+    setSendError('');
+    setSelectedFile(null);
+    setUploadProgress(0);
+    setShowGroupInfo(false);
+    setShowDeleteConfirm(false);
+    setLightboxImage(null);
+    isTypingRef.current = false;
+    if (typingTimeoutRef.current) clearTimeout(typingTimeoutRef.current);
+  }, [activeConversationId]);
+
+  useEffect(() => {
+    if (!lightboxImage) return;
+    const onKey = (e) => {
+      if (e.key === 'Escape') setLightboxImage(null);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [lightboxImage]);
+
+  // Scroll to bottom on new message, or preserve scroll when prepending older messages
+  useLayoutEffect(() => {
+    const el = listRef.current;
+    if (!el) return;
+    if (prependingRef.current) {
+      const diff = el.scrollHeight - prevScrollHeightRef.current;
+      el.scrollTop = diff;
+      prependingRef.current = false;
+    } else {
+      el.scrollTop = el.scrollHeight;
+    }
+  }, [messages.length, activeConversationId]);
+
+  const stopTyping = () => {
+    if (typingTimeoutRef.current) clearTimeout(typingTimeoutRef.current);
+    if (isTypingRef.current && socket && activeConversationId) {
+      socket.emit('typing:stop', { conversationId: activeConversationId });
+      isTypingRef.current = false;
+    }
+  };
+
+  const handleTextChange = (e) => {
+    const val = e.target.value;
+    setText(val);
+
+    if (!socket || !activeConversationId) return;
+    if (val.trim().length > 0) {
+      if (!isTypingRef.current) {
+        socket.emit('typing:start', { conversationId: activeConversationId });
+        isTypingRef.current = true;
+      }
+      if (typingTimeoutRef.current) clearTimeout(typingTimeoutRef.current);
+      typingTimeoutRef.current = setTimeout(() => {
+        stopTyping();
+      }, 2000);
+    } else {
+      stopTyping();
+    }
+  };
+
+  const handleFileChange = (e) => {
+    setSendError('');
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+
+    if (!ALLOWED_IMAGE_TYPES.has(file.type)) {
+      setSendError('Unsupported format. Choose PNG, JPEG, GIF, or WebP.');
+      return;
+    }
+    if (file.size > MAX_IMAGE_BYTES) {
+      setSendError('Image must be 5 MB or smaller.');
+      return;
+    }
+    setSelectedFile(file);
+  };
+
+  const handleLoadOlder = async () => {
+    const el = listRef.current;
+    if (el) {
+      prevScrollHeightRef.current = el.scrollHeight;
+      prependingRef.current = true;
+    }
+    await loadOlderMessages(activeConversationId);
+  };
+
+  const handleSubmit = async (e) => {
+    if (e) e.preventDefault();
+    if (sending || !activeConversationId) return;
+    const trimmed = text.trim();
+    if (!trimmed && !selectedFile) return;
+
+    setSending(true);
+    setSendError('');
+    setUploadProgress(0);
+    stopTyping();
+
+    try {
+      if (selectedFile) {
+        await sendImageMessage(activeConversationId, selectedFile, trimmed, (ev) => {
+          if (ev.total) setUploadProgress(Math.round((ev.loaded / ev.total) * 100));
+        });
+        setSelectedFile(null);
+        setText('');
+      } else {
+        await sendTextMessage(activeConversationId, trimmed);
+        setText('');
+      }
+    } catch (err) {
+      setSendError(err?.message || 'Failed to send message');
+    } finally {
+      setSending(false);
+      setUploadProgress(0);
+    }
+  };
+
+  const handleKeyDown = (e) => {
+    const isTouch = window.matchMedia('(pointer: coarse)').matches;
+    if (!isTouch && e.key === 'Enter' && !e.shiftKey) {
+      e.preventDefault();
+      handleSubmit();
+    }
+  };
+
+  if (!activeConversation) {
+    return (
+      <section className="chat-empty-pane" aria-label="No conversation selected">
+        <div className="chat-empty-card">
+          <div style={{ display: 'flex', alignItems: 'center', gap: 12, marginBottom: 14 }}>
+            <img
+              src="/logo.jpg"
+              alt="BRUTALCHAT logo"
+              style={{
+                width: 52,
+                height: 52,
+                border: '2px solid var(--ink)',
+                boxShadow: 'var(--shadow-small)',
+                objectFit: 'cover',
+              }}
+            />
+            <span className="nb-badge">READY</span>
+          </div>
+          <h2 style={{ fontFamily: 'var(--font-display)', margin: '0 0 8px' }}>
+            SELECT A CONVERSATION
+          </h2>
+          <p style={{ margin: 0, color: 'var(--muted)', lineHeight: 1.5 }}>
+            Pick an existing chat from the sidebar or start a new direct or group conversation.
+          </p>
+        </div>
+      </section>
+    );
+  }
+
+  const meta = getConversationDisplay(activeConversation, user?._id, onlineUserIds);
+  const canDelete = canDeleteConversation(activeConversation, user?._id);
+  const typingText =
+    typingUsers.length === 1
+      ? `${typingUsers[0]} is typing...`
+      : typingUsers.length > 1
+        ? `${typingUsers.join(', ')} are typing...`
+        : '';
+
+  return (
+    <section className="chat-window" aria-label={`Conversation with ${meta.title}`}>
+      <header className="chat-header">
+        <div className="chat-header__left">
+          <button
+            type="button"
+            className="nb-btn chat-header__back"
+            style={{ minHeight: 40, padding: '6px 10px' }}
+            onClick={() => openConversation(null)}
+            aria-label="Back to conversations"
+          >
+            <ArrowLeft size={18} />
+          </button>
+          <Avatar
+            name={meta.title}
+            color={meta.avatarColor}
+            isGroup={meta.isGroup}
+            isOnline={meta.isOnline}
+            size={40}
+          />
+          <div style={{ minWidth: 0 }}>
+            <h2 className="chat-header__title">{meta.title}</h2>
+            <div className="chat-header__sub">
+              {typingText
+                ? typingText
+                : meta.isGroup
+                  ? `${activeConversation.members?.length || 0} MEMBERS`
+                  : meta.isOnline
+                    ? 'ONLINE'
+                    : 'OFFLINE'}
+            </div>
+          </div>
+        </div>
+
+        <div className="chat-header__actions">
+          {meta.isGroup && (
+            <button
+              type="button"
+              className="nb-btn"
+              style={{ minHeight: 40, padding: '6px 12px' }}
+              onClick={() => setShowGroupInfo(true)}
+              aria-label="Group info and members"
+              title="Group info and members"
+            >
+              <Users size={16} /> <span className="sr-only">Group Info</span>
+            </button>
+          )}
+          {canDelete && (
+            <button
+              type="button"
+              className="nb-btn nb-btn--coral"
+              style={{ minHeight: 40, padding: '6px 10px' }}
+              onClick={() => setShowDeleteConfirm(true)}
+              aria-label={meta.isGroup ? 'Delete group' : 'Delete chat'}
+              title={meta.isGroup ? 'Delete group' : 'Delete chat'}
+            >
+              <Trash2 size={16} />
+            </button>
+          )}
+        </div>
+      </header>
+
+      <div className="chat-messages" ref={listRef}>
+        {pagination.hasMore && (
+          <button
+            type="button"
+            className="nb-btn chat-load-older"
+            onClick={handleLoadOlder}
+            disabled={loadingOlder}
+          >
+            {loadingOlder ? 'LOADING OLDER...' : 'LOAD OLDER MESSAGES'}
+          </button>
+        )}
+
+        {messagesError && (
+          <div className="nb-error-banner" role="alert">
+            {messagesError}{' '}
+            <button
+              type="button"
+              className="nb-btn"
+              style={{ marginLeft: 8, minHeight: 32 }}
+              onClick={() => openConversation(activeConversationId)}
+            >
+              <RefreshCw size={14} /> RETRY
+            </button>
+          </div>
+        )}
+
+        {messagesLoading && messages.length === 0 ? (
+          <p style={{ fontFamily: 'var(--font-mono)', textAlign: 'center' }}>LOADING HISTORY...</p>
+        ) : messages.length === 0 ? (
+          <p style={{ color: 'var(--muted)', textAlign: 'center', marginTop: 32 }}>
+            No messages yet. Say hello!
+          </p>
+        ) : (
+          messages.map((msg) => {
+            const senderId = String(msg.sender?._id || msg.sender);
+            const isOwn = senderId === String(user?._id);
+            const senderName = msg.sender?.name || 'User';
+
+            return (
+              <div key={msg._id} className={`msg-row ${isOwn ? 'msg-row--own' : 'msg-row--other'}`}>
+                {!isOwn && meta.isGroup && <span className="msg-sender">{senderName}</span>}
+                <div className={`msg-bubble ${isOwn ? 'msg-bubble--own' : ''}`}>
+                  {msg.image?.url &&
+                    (brokenImages.has(msg._id) ? (
+                      <div className="nb-badge" style={{ marginBottom: 6, background: 'var(--surface-alt)' }}>
+                        IMAGE UNAVAILABLE
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        className="msg-image-btn"
+                        onClick={() =>
+                          setLightboxImage({
+                            url: msg.image.url,
+                            alt: msg.text ? `Attachment: ${msg.text}` : 'Shared image',
+                            caption: msg.text || '',
+                            senderName: isOwn ? 'You' : senderName,
+                            time: formatTimestamp(msg.createdAt),
+                          })
+                        }
+                        aria-label="View full size image"
+                      >
+                        <img
+                          className="msg-image"
+                          src={msg.image.url}
+                          alt={msg.text ? `Attachment: ${msg.text}` : 'Shared image'}
+                          loading="lazy"
+                          onError={() =>
+                            setBrokenImages((prev) => new Set(prev).add(msg._id))
+                          }
+                        />
+                      </button>
+                    ))}
+                  {msg.text && <p className="msg-text">{msg.text}</p>}
+                </div>
+                <span className="msg-time">{formatTimestamp(msg.createdAt)}</span>
+              </div>
+            );
+          })
+        )}
+      </div>
+
+      <div className="chat-typing-bar" aria-live="polite">
+        {typingText}
+      </div>
+
+      <form className="chat-composer-wrap" onSubmit={handleSubmit}>
+        {sendError && (
+          <div className="nb-error-banner" role="alert">
+            {sendError}
+          </div>
+        )}
+
+        {selectedFile && (
+          <div className="chat-image-preview">
+            <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
+              {previewUrl && <img src={previewUrl} alt="Selected upload preview" />}
+              <div style={{ minWidth: 0 }}>
+                <div style={{ fontWeight: 700, fontSize: '0.875rem', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                  {selectedFile.name}
+                </div>
+                <div style={{ fontFamily: 'var(--font-mono)', fontSize: '0.75rem', color: 'var(--muted)' }}>
+                  {(selectedFile.size / 1024).toFixed(1)} KB
+                  {sending && uploadProgress > 0 ? ` — ${uploadProgress}%` : ''}
+                </div>
+              </div>
+            </div>
+            <button
+              type="button"
+              className="nb-btn"
+              style={{ minHeight: 36, padding: '4px 8px' }}
+              onClick={() => setSelectedFile(null)}
+              disabled={sending}
+              aria-label="Remove selected image"
+            >
+              <X size={16} />
+            </button>
+          </div>
+        )}
+
+        <div className="chat-composer">
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept="image/jpeg,image/png,image/gif,image/webp"
+            className="sr-only"
+            onChange={handleFileChange}
+            aria-label="Attach image"
+          />
+          <button
+            type="button"
+            className="nb-btn"
+            style={{ padding: '10px 12px' }}
+            onClick={() => fileInputRef.current?.click()}
+            disabled={sending}
+            aria-label="Attach image"
+            title="Attach image"
+          >
+            <ImagePlus size={18} />
+          </button>
+
+          <label htmlFor="message-composer-input" className="sr-only">
+            Message text
+          </label>
+          <textarea
+            id="message-composer-input"
+            className="chat-textarea"
+            placeholder="Write a message..."
+            rows={1}
+            maxLength={2000}
+            value={text}
+            onChange={handleTextChange}
+            onKeyDown={handleKeyDown}
+            disabled={sending}
+          />
+
+          <button
+            type="submit"
+            className="nb-btn nb-btn--cobalt"
+            style={{ padding: '10px 14px' }}
+            disabled={sending || (!text.trim() && !selectedFile)}
+            aria-label="Send message"
+          >
+            <Send size={18} />
+          </button>
+        </div>
+      </form>
+
+      {showGroupInfo && meta.isGroup && (
+        <GroupInfoModal
+          conversation={activeConversation}
+          currentUserId={user?._id}
+          onClose={() => setShowGroupInfo(false)}
+          onAddMembers={addMembersToGroup}
+        />
+      )}
+
+      {showDeleteConfirm && (
+        <DeleteConversationModal
+          conversation={activeConversation}
+          title={meta.title}
+          canDelete={canDelete}
+          initialMode="confirm"
+          onClose={() => setShowDeleteConfirm(false)}
+          onConfirmDelete={deleteConversation}
+        />
+      )}
+
+      {lightboxImage && (
+        <div
+          className="chat-lightbox"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Full size image preview"
+          onClick={() => setLightboxImage(null)}
+        >
+          <div className="chat-lightbox__bar" onClick={(e) => e.stopPropagation()}>
+            <div>
+              <strong style={{ fontFamily: 'var(--font-display)' }}>
+                {lightboxImage.senderName}
+              </strong>{' '}
+              <span style={{ fontFamily: 'var(--font-mono)', fontSize: '0.8rem', color: 'var(--muted)' }}>
+                {lightboxImage.time}
+              </span>
+            </div>
+            <button
+              type="button"
+              className="nb-btn"
+              style={{ minHeight: 38, padding: '6px 10px' }}
+              onClick={() => setLightboxImage(null)}
+              aria-label="Close image preview"
+              autoFocus
+            >
+              <X size={18} />
+            </button>
+          </div>
+
+          <div className="chat-lightbox__img-wrap">
+            <img
+              className="chat-lightbox__img"
+              src={lightboxImage.url}
+              alt={lightboxImage.alt}
+              onClick={(e) => e.stopPropagation()}
+            />
+          </div>
+
+          {lightboxImage.caption && (
+            <div className="chat-lightbox__caption" onClick={(e) => e.stopPropagation()}>
+              {lightboxImage.caption}
+            </div>
+          )}
+        </div>
+      )}
+    </section>
+  );
+}

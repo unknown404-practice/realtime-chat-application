@@ -17,6 +17,16 @@
 
 ---
 
+## Live Deployment
+
+| Service | Platform | URL |
+|---|---|---|
+| **Frontend App** | Vercel | [https://realtime-chat-application-mu-nine.vercel.app](https://realtime-chat-application-mu-nine.vercel.app) |
+| **Backend API & Socket.IO** | Render | [https://realtime-chat-application-inc2.onrender.com](https://realtime-chat-application-inc2.onrender.com) |
+| **API Health Check** | Render | [https://realtime-chat-application-inc2.onrender.com/api/health](https://realtime-chat-application-inc2.onrender.com/api/health) |
+
+---
+
 ## Table of Contents
 
 - [Landing Page Preview](#landing-page-preview)

@@ -1,6 +1,7 @@
 import express from 'express';
 import cors from 'cors';
 import helmet from 'helmet';
+import mongoose from 'mongoose';
 import { env } from './config/env.js';
 import { corsOptionsDelegate } from './config/cors.js';
 import healthRoutes from './routes/health.js';
@@ -16,6 +17,16 @@ export function createApp() {
   app.use(helmet());
   app.use(cors(corsOptionsDelegate));
   app.use(express.json({ limit: '100kb' }));
+
+  app.get('/', (_req, res) => {
+    const db = mongoose.connection.readyState === 1 ? 'connected' : 'disconnected';
+    res.status(200).json({
+      message: 'Backend API is running successfully',
+      status: 'ok',
+      db,
+      timestamp: new Date().toISOString(),
+    });
+  });
 
   app.use('/api/health', healthRoutes);
   app.use('/api/auth', authRoutes);

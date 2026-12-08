@@ -167,6 +167,23 @@ export function ChatWindow() {
     }
   }, [messages, activeConversationId, user?._id]);
 
+  const handleLoadOlder = async () => {
+    if (!activeConversationId || loadingOlder || !pagination.hasMore) return;
+    const el = listRef.current;
+    if (el) {
+      prevScrollHeightRef.current = el.scrollHeight;
+      prependingRef.current = true;
+    }
+    try {
+      const loaded = await loadOlderMessages(activeConversationId);
+      if (!loaded) {
+        prependingRef.current = false;
+      }
+    } catch {
+      prependingRef.current = false;
+    }
+  };
+
   const handleScroll = () => {
     const el = listRef.current;
     if (!el) return;
@@ -174,6 +191,9 @@ export function ChatWindow() {
     isNearBottomRef.current = nearBottom;
     if (nearBottom) {
       setHasUnreadBelow(false);
+    }
+    if (el.scrollTop <= 40 && pagination.hasMore && !loadingOlder) {
+      handleLoadOlder();
     }
   };
 
@@ -230,19 +250,6 @@ export function ChatWindow() {
       return;
     }
     setSelectedFile(file);
-  };
-
-  const handleLoadOlder = async () => {
-    const el = listRef.current;
-    if (el) {
-      prevScrollHeightRef.current = el.scrollHeight;
-      prependingRef.current = true;
-    }
-    try {
-      await loadOlderMessages(activeConversationId);
-    } finally {
-      prependingRef.current = false;
-    }
   };
 
   const handleSubmit = async (e) => {

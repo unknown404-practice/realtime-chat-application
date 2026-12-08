@@ -58,6 +58,12 @@ export function ChatProvider({ children }) {
   const typingTimersRef = useRef(new Map());
   const activeConvRef = useRef(null);
   const wasDisconnectedRef = useRef(false);
+  const loadingOlderRef = useRef(false);
+  const messagesByConvRef = useRef({});
+
+  useEffect(() => {
+    messagesByConvRef.current = messagesByConv;
+  }, [messagesByConv]);
 
   useEffect(() => {
     activeConvRef.current = activeConversationId;
@@ -377,12 +383,24 @@ export function ChatProvider({ children }) {
       try {
         const page = await conversationsApi.getMessages(conversationId, { limit: 30 });
         if (activeConvRef.current !== conversationId) return;
+        const existingCount = (messagesByConvRef.current[conversationId] || []).length;
+        const incomingCount = (page.messages || []).length;
         setMessagesByConv((prev) => ({
           ...prev,
           [conversationId]: mergeUniqueMessages(prev[conversationId], page.messages || []),
         }));
         setPaginationByConv((prev) => {
-          if (prev[conversationId]) return prev;
+          const existingPage = prev[conversationId];
+          if (
+            existingPage?.nextCursor &&
+            page.nextCursor &&
+            existingPage.nextCursor < page.nextCursor
+          ) {
+            return prev;
+          }
+          if (existingPage && existingPage.hasMore === false && existingCount > incomingCount) {
+            return prev;
+          }
           return {
             ...prev,
             [conversationId]: { hasMore: page.hasMore, nextCursor: page.nextCursor },
@@ -408,9 +426,11 @@ export function ChatProvider({ children }) {
 
   const loadOlderMessages = useCallback(async (conversationId) => {
     const pageInfo = paginationByConv[conversationId];
-    if (!pageInfo?.hasMore || !pageInfo?.nextCursor || loadingOlder) return;
+    if (!pageInfo?.hasMore || !pageInfo?.nextCursor || loadingOlderRef.current) return 0;
 
+    loadingOlderRef.current = true;
     setLoadingOlder(true);
+    setMessagesError('');
     try {
       const page = await conversationsApi.getMessages(conversationId, {
         before: pageInfo.nextCursor,
@@ -425,10 +445,14 @@ export function ChatProvider({ children }) {
         [conversationId]: { hasMore: page.hasMore, nextCursor: page.nextCursor },
       }));
       return page.messages?.length || 0;
+    } catch (err) {
+      setMessagesError(getApiErrorMessage(err, 'Failed to load older messages'));
+      return 0;
     } finally {
+      loadingOlderRef.current = false;
       setLoadingOlder(false);
     }
-  }, [paginationByConv, loadingOlder]);
+  }, [paginationByConv]);
 
   const sendTextMessage = useCallback(
     async (conversationId, text, options = {}) => {

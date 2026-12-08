@@ -171,7 +171,9 @@ export async function getMessagesPage({ conversationId, userId, before, limit = 
 
   const nextCursor =
     hasMore && messages.length > 0
-      ? `${new Date(messages[0].createdAt).toISOString()}_${messages[0]._id}`
+      ? `${new Date(
+          messages[0].createdAt || messages[0]._id.getTimestamp()
+        ).toISOString()}_${messages[0]._id}`
       : null;
 
   return { messages, hasMore, nextCursor };

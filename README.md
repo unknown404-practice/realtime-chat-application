@@ -280,11 +280,11 @@ npm --prefix client run dev
 ## Testing & Verification
 
 ```bash
-# Backend lint, integration, Socket.IO & E2E tests (9 files, 32 tests)
+# Backend lint, integration, Socket.IO & E2E tests (9 files, 33 tests)
 npm --prefix server run lint
 npm --prefix server test
 
-# Frontend lint, component & context tests (7 files, 22 tests)
+# Frontend lint, component & context tests (7 files, 23 tests)
 npm --prefix client run lint
 npm --prefix client test
 

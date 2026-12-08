@@ -3,6 +3,7 @@ import {
   ArrowLeft,
   CornerUpLeft,
   ImagePlus,
+  LogOut,
   Pencil,
   Send,
   Users,
@@ -409,6 +410,18 @@ export function ChatWindow() {
               title="Group info and members"
             >
               <Users size={16} /> <span className="sr-only">Group Info</span>
+            </button>
+          )}
+          {meta.isGroup && user?._id && (
+            <button
+              type="button"
+              className="nb-btn nb-btn--amber"
+              style={{ minHeight: 40, padding: '6px 10px' }}
+              onClick={() => removeGroupMember(activeConversationId, user._id).catch((err) => setSendError(err?.response?.data?.error || 'Failed to leave group'))}
+              aria-label="Leave group"
+              title="Leave group"
+            >
+              <LogOut size={16} />
             </button>
           )}
           {canDelete && (

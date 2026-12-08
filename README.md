@@ -266,7 +266,9 @@ npm --prefix client run dev
 | `JWT_SECRET` | Server / Docker | Secret key for signing JWTs |
 | `JWT_EXPIRES_IN` | Server / Docker | Token expiration (`7d` default) |
 | `CLIENT_ORIGIN` | Server / Docker | Allowed frontend origins (comma-separated) |
-| `ALLOW_SAME_ORIGIN` | Server / Docker | Allow same-host reverse-proxy requests (`true` in Docker) |
+| `ALLOW_SAME_ORIGIN` | Server / Docker | Allow same-host reverse-proxy requests (`true` in Docker, opt-in) |
+| `TRUST_PROXY` | Server / Docker | Express `trust proxy` hop count (`1` behind Nginx/Render) |
+| `REDIS_URL` | Server / Docker | Optional Redis URL for multi-instance Socket.IO adapter |
 | `CLOUDINARY_CLOUD_NAME` | Server / Docker | Cloudinary cloud name for image uploads |
 | `CLOUDINARY_API_KEY` | Server / Docker | Cloudinary API key |
 | `CLOUDINARY_API_SECRET` | Server / Docker | Cloudinary API secret |
@@ -278,10 +280,12 @@ npm --prefix client run dev
 ## Testing & Verification
 
 ```bash
-# Backend integration, Socket.IO & E2E tests (8 files, 23 tests)
+# Backend lint, integration, Socket.IO & E2E tests (9 files, 32 tests)
+npm --prefix server run lint
 npm --prefix server test
 
-# Frontend component & context tests (3 files, 12 tests)
+# Frontend lint, component & context tests (7 files, 22 tests)
+npm --prefix client run lint
 npm --prefix client test
 
 # Production bundle build

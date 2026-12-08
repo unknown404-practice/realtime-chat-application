@@ -17,6 +17,7 @@ jobs:
           cache: npm
           cache-dependency-path: server/package-lock.json
       - run: npm --prefix server ci
+      - run: npm --prefix server run lint
       - run: npm --prefix server test
 
   client-test-and-build:
@@ -29,6 +30,7 @@ jobs:
           cache: npm
           cache-dependency-path: client/package-lock.json
       - run: npm --prefix client ci
+      - run: npm --prefix client run lint
       - run: npm --prefix client test
       - run: npm --prefix client run build
 

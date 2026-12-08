@@ -2,6 +2,7 @@ import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
 import { AuthProvider, useAuth } from './context/AuthContext.jsx';
 import { SocketProvider } from './context/SocketContext.jsx';
 import { ChatProvider } from './context/ChatContext.jsx';
+import { ErrorBoundary } from './components/ErrorBoundary.jsx';
 import { AuthPage } from './pages/AuthPage.jsx';
 import { ChatShell } from './pages/ChatShell.jsx';
 
@@ -66,14 +67,16 @@ export function AppRoutes() {
 
 export default function App() {
   return (
-    <BrowserRouter>
-      <AuthProvider>
-        <SocketProvider>
-          <ChatProvider>
-            <AppRoutes />
-          </ChatProvider>
-        </SocketProvider>
-      </AuthProvider>
-    </BrowserRouter>
+    <ErrorBoundary>
+      <BrowserRouter>
+        <AuthProvider>
+          <SocketProvider>
+            <ChatProvider>
+              <AppRoutes />
+            </ChatProvider>
+          </SocketProvider>
+        </AuthProvider>
+      </BrowserRouter>
+    </ErrorBoundary>
   );
 }

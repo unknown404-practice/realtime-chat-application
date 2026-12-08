@@ -4,14 +4,24 @@ import { AppError } from '../middleware/errorHandler.js';
 export function isSameHostOrigin(origin, req) {
   if (!origin || !req?.headers) return false;
   try {
-    const originHost = new URL(origin).host.toLowerCase();
-    const forwardedHost =
-      typeof req.headers['x-forwarded-host'] === 'string'
+    const parsed = new URL(origin);
+    const originHost = parsed.host.toLowerCase();
+    const originProto = parsed.protocol.replace(':', '').toLowerCase();
+
+    const trustProxy = Boolean(env.trustProxy);
+    const rawHost =
+      trustProxy && typeof req.headers['x-forwarded-host'] === 'string'
         ? req.headers['x-forwarded-host'].split(',')[0].trim().toLowerCase()
-        : '';
-    const host =
-      typeof req.headers.host === 'string' ? req.headers.host.trim().toLowerCase() : '';
-    return Boolean(originHost && (originHost === forwardedHost || originHost === host));
+        : typeof req.headers.host === 'string'
+          ? req.headers.host.trim().toLowerCase()
+          : '';
+
+    const rawProto =
+      trustProxy && typeof req.headers['x-forwarded-proto'] === 'string'
+        ? req.headers['x-forwarded-proto'].split(',')[0].trim().toLowerCase()
+        : (req.protocol || 'http').toLowerCase();
+
+    return Boolean(originHost && rawHost && originHost === rawHost && originProto === rawProto);
   } catch {
     return false;
   }

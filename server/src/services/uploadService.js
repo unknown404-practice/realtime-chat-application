@@ -9,7 +9,11 @@ export function detectImageFormat(buffer) {
     buffer[0] === 0x89 &&
     buffer[1] === 0x50 &&
     buffer[2] === 0x4e &&
-    buffer[3] === 0x47
+    buffer[3] === 0x47 &&
+    buffer[4] === 0x0d &&
+    buffer[5] === 0x0a &&
+    buffer[6] === 0x1a &&
+    buffer[7] === 0x0a
   ) {
     return 'png';
   }
@@ -20,12 +24,8 @@ export function detectImageFormat(buffer) {
   }
 
   // GIF: GIF87a or GIF89a
-  if (
-    buffer[0] === 0x47 &&
-    buffer[1] === 0x49 &&
-    buffer[2] === 0x46 &&
-    buffer[3] === 0x38
-  ) {
+  const gifHeader = buffer.subarray(0, 6).toString('ascii');
+  if (gifHeader === 'GIF87a' || gifHeader === 'GIF89a') {
     return 'gif';
   }
 
@@ -84,9 +84,13 @@ export async function deleteCloudinaryImages(publicIds = []) {
     return;
   }
 
-  await Promise.allSettled(
-    ids.map((publicId) =>
-      client.uploader.destroy(publicId, { resource_type: 'image' })
-    )
-  );
+  const BATCH_SIZE = 10;
+  for (let i = 0; i < ids.length; i += BATCH_SIZE) {
+    const batch = ids.slice(i, i + BATCH_SIZE);
+    await Promise.allSettled(
+      batch.map((publicId) =>
+        client.uploader.destroy(publicId, { resource_type: 'image' })
+      )
+    );
+  }
 }

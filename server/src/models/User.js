@@ -28,6 +28,10 @@ const userSchema = new mongoose.Schema(
       type: String,
       default: () => AVATAR_COLORS[Math.floor(Math.random() * AVATAR_COLORS.length)],
     },
+    tokenVersion: {
+      type: Number,
+      default: 0,
+    },
   },
   {
     timestamps: true,
@@ -40,5 +44,7 @@ const userSchema = new mongoose.Schema(
     },
   }
 );
+
+userSchema.index({ name: 1 });
 
 export const User = mongoose.models.User || mongoose.model('User', userSchema);

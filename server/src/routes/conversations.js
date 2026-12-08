@@ -1,4 +1,5 @@
 import { Router } from 'express';
+import rateLimit from 'express-rate-limit';
 import { requireAuth } from '../middleware/auth.js';
 import {
   addGroupMembers,
@@ -9,12 +10,35 @@ import {
   formatConversationForUser,
   listUserConversations,
   markConversationRead,
+  removeGroupMember,
+  renameGroupConversation,
 } from '../services/conversationService.js';
-import { createMessage, getMessagesPage } from '../services/messageService.js';
+import {
+  createMessage,
+  deleteMessage,
+  editMessage,
+  getMessagesPage,
+} from '../services/messageService.js';
 import { uploadImageMiddleware } from '../middleware/upload.js';
-import { uploadImageBuffer } from '../services/uploadService.js';
+import { deleteCloudinaryImages, uploadImageBuffer } from '../services/uploadService.js';
 
 const router = Router();
+
+const messageLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: process.env.NODE_ENV === 'test' ? 1000 : 60,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: 'Too many messages sent, please slow down' },
+});
+
+const uploadLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: process.env.NODE_ENV === 'test' ? 1000 : 20,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: 'Too many image uploads, please wait a moment' },
+});
 
 router.use(requireAuth);
 
@@ -34,6 +58,16 @@ router.post('/direct', async (req, res, next) => {
       req.user._id,
       targetUserId
     );
+    if (created) {
+      const io = req.app.get('io');
+      if (io) {
+        const { unreadCount: _ignored, ...safeConv } = conversation;
+        io.to(`user:${req.user._id}`).emit('conversation:created', { conversation });
+        io.to(`user:${targetUserId}`).emit('conversation:created', {
+          conversation: { ...safeConv, unreadCount: 0 },
+        });
+      }
+    }
     return res.status(created ? 201 : 200).json({ conversation });
   } catch (err) {
     next(err);
@@ -69,18 +103,77 @@ router.post('/:conversationId/members', async (req, res, next) => {
 
     const io = req.app.get('io');
     if (io) {
+      const addedSet = new Set(addedUserIds.map(String));
+      const { unreadCount: _ignored, ...safeConversation } = conversation;
       for (const uid of addedUserIds) {
-        io.to(`user:${uid}`).emit('conversation:created', { conversation });
+        io.to(`user:${uid}`).emit('conversation:created', {
+          conversation: { ...safeConversation, unreadCount: 0 },
+        });
       }
       for (const member of conversation.members) {
-        io.to(`user:${member._id}`).emit('conversation:updated', {
-          conversationId: String(conversation._id),
-          conversation,
-        });
+        const mid = String(member._id);
+        if (!addedSet.has(mid)) {
+          io.to(`user:${mid}`).emit('conversation:updated', {
+            conversationId: String(conversation._id),
+            conversation: safeConversation,
+          });
+        }
       }
     }
 
     return res.status(200).json({ conversation });
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.patch('/:conversationId', async (req, res, next) => {
+  try {
+    const conversation = await renameGroupConversation(
+      req.params.conversationId,
+      req.user._id,
+      req.body?.name
+    );
+    const io = req.app.get('io');
+    if (io) {
+      const { unreadCount: _ignored, ...safeConv } = conversation;
+      for (const member of conversation.members) {
+        io.to(`user:${member._id}`).emit('conversation:updated', {
+          conversationId: String(conversation._id),
+          conversation: safeConv,
+        });
+      }
+    }
+    return res.status(200).json({ conversation });
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.delete('/:conversationId/members/:userId', async (req, res, next) => {
+  try {
+    const result = await removeGroupMember(
+      req.params.conversationId,
+      req.user._id,
+      req.params.userId
+    );
+    const io = req.app.get('io');
+    if (io) {
+      io.in(`user:${result.removedUserId}`).socketsLeave(`conv:${result.conversationId}`);
+      io.to(`user:${result.removedUserId}`).emit('conversation:deleted', {
+        conversationId: result.conversationId,
+      });
+      if (!result.deleted && result.conversation) {
+        const { unreadCount: _ignored, ...safeConv } = result.conversation;
+        for (const uid of result.remainingMemberIds) {
+          io.to(`user:${uid}`).emit('conversation:updated', {
+            conversationId: result.conversationId,
+            conversation: safeConv,
+          });
+        }
+      }
+    }
+    return res.status(200).json(result);
   } catch (err) {
     next(err);
   }
@@ -91,6 +184,58 @@ router.get('/:conversationId', async (req, res, next) => {
     const conv = await assertMembership(req.params.conversationId, req.user._id);
     const conversation = await formatConversationForUser(conv, req.user._id);
     return res.status(200).json({ conversation });
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.patch('/:conversationId', async (req, res, next) => {
+  try {
+    const conversation = await renameGroupConversation(
+      req.params.conversationId,
+      req.user._id,
+      req.body?.name
+    );
+    const io = req.app.get('io');
+    if (io) {
+      const { unreadCount: _ignored, ...safeConv } = conversation;
+      for (const member of conversation.members) {
+        io.to(`user:${member._id}`).emit('conversation:updated', {
+          conversationId: String(conversation._id),
+          conversation: safeConv,
+        });
+      }
+    }
+    return res.status(200).json({ conversation });
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.delete('/:conversationId/members/:userId', async (req, res, next) => {
+  try {
+    const result = await removeGroupMember(
+      req.params.conversationId,
+      req.user._id,
+      req.params.userId
+    );
+    const io = req.app.get('io');
+    if (io) {
+      io.in(`user:${result.removedUserId}`).socketsLeave(`conv:${result.conversationId}`);
+      io.to(`user:${result.removedUserId}`).emit('conversation:deleted', {
+        conversationId: result.conversationId,
+      });
+      if (!result.deleted && result.conversation) {
+        const { unreadCount: _ignored, ...safeConv } = result.conversation;
+        for (const uid of result.remainingMemberIds) {
+          io.to(`user:${uid}`).emit('conversation:updated', {
+            conversationId: result.conversationId,
+            conversation: safeConv,
+          });
+        }
+      }
+    }
+    return res.status(200).json(result);
   } catch (err) {
     next(err);
   }
@@ -155,15 +300,17 @@ router.get('/:conversationId/messages', async (req, res, next) => {
   }
 });
 
-router.post('/:conversationId/messages', async (req, res, next) => {
+router.post('/:conversationId/messages', messageLimiter, async (req, res, next) => {
   try {
-    const { text } = req.body || {};
+    const { text, replyTo, clientTempId } = req.body || {};
     const { message, conversation } = await createMessage({
       conversationId: req.params.conversationId,
       senderId: req.user._id,
       text,
+      replyTo,
     });
 
+    const outgoing = clientTempId ? { ...message, clientTempId } : message;
     const typingTracker = req.app.get('typingTracker');
     if (typingTracker) {
       typingTracker.clearUserTyping(conversation._id, req.user._id);
@@ -171,18 +318,53 @@ router.post('/:conversationId/messages', async (req, res, next) => {
 
     const io = req.app.get('io');
     if (io) {
-      io.to(`conv:${conversation._id}`).emit('message:new', { message });
+      io.to(`conv:${conversation._id}`).emit('message:new', { message: outgoing });
       for (const memberId of conversation.members) {
         io.to(`user:${memberId}`).emit('conversation:updated', {
           conversationId: String(conversation._id),
-          lastMessage: message,
+          lastMessage: outgoing,
           lastActivityAt: message.createdAt,
           senderId: String(req.user._id),
         });
       }
     }
 
-    return res.status(201).json({ message });
+    return res.status(201).json({ message: outgoing });
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.patch('/:conversationId/messages/:messageId', async (req, res, next) => {
+  try {
+    const message = await editMessage({
+      conversationId: req.params.conversationId,
+      messageId: req.params.messageId,
+      actorId: req.user._id,
+      text: req.body?.text,
+    });
+    const io = req.app.get('io');
+    if (io) {
+      io.to(`conv:${req.params.conversationId}`).emit('message:updated', { message });
+    }
+    return res.status(200).json({ message });
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.delete('/:conversationId/messages/:messageId', async (req, res, next) => {
+  try {
+    const message = await deleteMessage({
+      conversationId: req.params.conversationId,
+      messageId: req.params.messageId,
+      actorId: req.user._id,
+    });
+    const io = req.app.get('io');
+    if (io) {
+      io.to(`conv:${req.params.conversationId}`).emit('message:deleted', { message });
+    }
+    return res.status(200).json({ message });
   } catch (err) {
     next(err);
   }
@@ -190,6 +372,7 @@ router.post('/:conversationId/messages', async (req, res, next) => {
 
 router.post(
   '/:conversationId/messages/image',
+  uploadLimiter,
   async (req, res, next) => {
     try {
       await assertMembership(req.params.conversationId, req.user._id);
@@ -205,13 +388,25 @@ router.post(
         return res.status(400).json({ error: 'Image file is required' });
       }
 
+      const rawText = typeof req.body?.text === 'string' ? req.body.text.trim() : '';
+      if (rawText.length > 2000) {
+        return res.status(400).json({ error: 'Message cannot exceed 2000 characters' });
+      }
+
       const image = await uploadImageBuffer(req.file.buffer);
-      const { message, conversation } = await createMessage({
-        conversationId: req.params.conversationId,
-        senderId: req.user._id,
-        text: req.body?.text || '',
-        image,
-      });
+      let result;
+      try {
+        result = await createMessage({
+          conversationId: req.params.conversationId,
+          senderId: req.user._id,
+          text: rawText,
+          image,
+        });
+      } catch (err) {
+        await deleteCloudinaryImages([image.publicId]).catch(() => {});
+        throw err;
+      }
+      const { message, conversation } = result;
 
       const typingTracker = req.app.get('typingTracker');
       if (typingTracker) {

@@ -1,5 +1,15 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { ArrowLeft, ImagePlus, Send, Users, X, RefreshCw, Trash2 } from 'lucide-react';
+import {
+  ArrowLeft,
+  CornerUpLeft,
+  ImagePlus,
+  Pencil,
+  Send,
+  Users,
+  X,
+  RefreshCw,
+  Trash2,
+} from 'lucide-react';
 import { useAuth } from '../context/AuthContext.jsx';
 import { useSocket } from '../context/SocketContext.jsx';
 import { useChat } from '../context/ChatContext.jsx';
@@ -35,7 +45,11 @@ export function ChatWindow() {
     loadOlderMessages,
     sendTextMessage,
     sendImageMessage,
+    editMessage,
+    deleteMessage,
     addMembersToGroup,
+    renameGroup,
+    removeGroupMember,
     deleteConversation,
   } = useChat();
 
@@ -49,14 +63,22 @@ export function ChatWindow() {
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
   const [brokenImages, setBrokenImages] = useState(() => new Set());
   const [lightboxImage, setLightboxImage] = useState(null);
+  const [hasUnreadBelow, setHasUnreadBelow] = useState(false);
+  const [replyTarget, setReplyTarget] = useState(null);
+  const [editingMsg, setEditingMsg] = useState(null);
 
   const listRef = useRef(null);
   const fileInputRef = useRef(null);
+  const textareaRef = useRef(null);
+  const isNearBottomRef = useRef(true);
+  const lastConvIdRef = useRef(null);
   const typingTimeoutRef = useRef(null);
   const isTypingRef = useRef(false);
   const lastTypingEmitRef = useRef(0);
   const prevScrollHeightRef = useRef(0);
   const prependingRef = useRef(false);
+  const draftsByConvRef = useRef(new Map());
+  const textRef = useRef('');
 
   // Clean up object URL for image preview
   useEffect(() => {
@@ -69,7 +91,7 @@ export function ChatWindow() {
     return () => URL.revokeObjectURL(url);
   }, [selectedFile]);
 
-  // Reset composer state on conversation switch and stop typing in the previous conversation
+  // Reset composer state on conversation switch, preserve per-conversation drafts, and stop typing
   useEffect(() => {
     setSendError('');
     setSelectedFile(null);
@@ -77,12 +99,29 @@ export function ChatWindow() {
     setShowGroupInfo(false);
     setShowDeleteConfirm(false);
     setLightboxImage(null);
+    setReplyTarget(null);
+    setEditingMsg(null);
+    setBrokenImages(new Set());
+    setHasUnreadBelow(false);
+    isNearBottomRef.current = true;
+    const restoredDraft = activeConversationId
+      ? draftsByConvRef.current.get(activeConversationId) || ''
+      : '';
+    setText(restoredDraft);
+    textRef.current = restoredDraft;
+    if (textareaRef.current) {
+      textareaRef.current.style.height = 'auto';
+    }
     isTypingRef.current = false;
     lastTypingEmitRef.current = 0;
     if (typingTimeoutRef.current) clearTimeout(typingTimeoutRef.current);
 
     const leavingConvId = activeConversationId;
+    const draftsMap = draftsByConvRef.current;
     return () => {
+      if (leavingConvId) {
+        draftsMap.set(leavingConvId, textRef.current);
+      }
       if (typingTimeoutRef.current) {
         clearTimeout(typingTimeoutRef.current);
         typingTimeoutRef.current = null;
@@ -104,18 +143,39 @@ export function ChatWindow() {
     return () => window.removeEventListener('keydown', onKey);
   }, [lightboxImage]);
 
-  // Scroll to bottom on new message, or preserve scroll when prepending older messages
+  // Scroll to bottom on new message only when near bottom (or self/initial switch), and preserve scroll when prepending
   useLayoutEffect(() => {
     const el = listRef.current;
     if (!el) return;
+    const switchedConv = lastConvIdRef.current !== activeConversationId;
+    lastConvIdRef.current = activeConversationId;
+
     if (prependingRef.current) {
       const diff = el.scrollHeight - prevScrollHeightRef.current;
       el.scrollTop = diff;
       prependingRef.current = false;
-    } else {
-      el.scrollTop = el.scrollHeight;
+      return;
     }
-  }, [messages.length, activeConversationId]);
+
+    const lastMsg = messages[messages.length - 1];
+    const isOwnLast = lastMsg && String(lastMsg.sender?._id || lastMsg.sender) === String(user?._id);
+    if (switchedConv || isNearBottomRef.current || isOwnLast) {
+      el.scrollTop = el.scrollHeight;
+      setHasUnreadBelow(false);
+    } else if (messages.length > 0) {
+      setHasUnreadBelow(true);
+    }
+  }, [messages, activeConversationId, user?._id]);
+
+  const handleScroll = () => {
+    const el = listRef.current;
+    if (!el) return;
+    const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 120;
+    isNearBottomRef.current = nearBottom;
+    if (nearBottom) {
+      setHasUnreadBelow(false);
+    }
+  };
 
   const stopTyping = () => {
     if (typingTimeoutRef.current) {
@@ -132,6 +192,11 @@ export function ChatWindow() {
   const handleTextChange = (e) => {
     const val = e.target.value;
     setText(val);
+    textRef.current = val;
+    if (textareaRef.current) {
+      textareaRef.current.style.height = 'auto';
+      textareaRef.current.style.height = `${Math.min(textareaRef.current.scrollHeight, 120)}px`;
+    }
 
     if (!socket || connectionStatus !== 'connected' || !activeConversationId) return;
     if (val.trim().length > 0) {
@@ -173,7 +238,11 @@ export function ChatWindow() {
       prevScrollHeightRef.current = el.scrollHeight;
       prependingRef.current = true;
     }
-    await loadOlderMessages(activeConversationId);
+    try {
+      await loadOlderMessages(activeConversationId);
+    } finally {
+      prependingRef.current = false;
+    }
   };
 
   const handleSubmit = async (e) => {
@@ -188,15 +257,27 @@ export function ChatWindow() {
     stopTyping();
 
     try {
-      if (selectedFile) {
+      if (editingMsg) {
+        await editMessage(activeConversationId, editingMsg._id, trimmed);
+        setEditingMsg(null);
+        setText('');
+        textRef.current = '';
+        draftsByConvRef.current.delete(activeConversationId);
+      } else if (selectedFile) {
         await sendImageMessage(activeConversationId, selectedFile, trimmed, (ev) => {
           if (ev.total) setUploadProgress(Math.round((ev.loaded / ev.total) * 100));
         });
         setSelectedFile(null);
+        setReplyTarget(null);
         setText('');
+        textRef.current = '';
+        draftsByConvRef.current.delete(activeConversationId);
       } else {
-        await sendTextMessage(activeConversationId, trimmed);
+        await sendTextMessage(activeConversationId, trimmed, { replyTo: replyTarget });
+        setReplyTarget(null);
         setText('');
+        textRef.current = '';
+        draftsByConvRef.current.delete(activeConversationId);
       }
     } catch (err) {
       setSendError(err?.message || 'Failed to send message');
@@ -207,6 +288,7 @@ export function ChatWindow() {
   };
 
   const handleKeyDown = (e) => {
+    if (e.nativeEvent?.isComposing) return;
     const isTouch = window.matchMedia('(pointer: coarse)').matches;
     if (!isTouch && e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault();
@@ -245,6 +327,9 @@ export function ChatWindow() {
 
   const meta = getConversationDisplay(activeConversation, user?._id, onlineUserIds);
   const canDelete = canDeleteConversation(activeConversation, user?._id);
+  const isAdmin =
+    meta.isGroup &&
+    String(activeConversation.admin?._id || activeConversation.admin) === String(user?._id);
   const typingText =
     typingUsers.length === 1
       ? `${typingUsers[0]} is typing...`
@@ -334,7 +419,7 @@ export function ChatWindow() {
         </div>
       </header>
 
-      <div className="chat-messages" ref={listRef}>
+      <div className="chat-messages" ref={listRef} onScroll={handleScroll}>
         {pagination.hasMore && (
           <button
             type="button"
@@ -371,48 +456,161 @@ export function ChatWindow() {
             const senderId = String(msg.sender?._id || msg.sender);
             const isOwn = senderId === String(user?._id);
             const senderName = msg.sender?.name || 'User';
+            const isDeleted = Boolean(msg.deletedAt);
+            const isTemp = String(msg._id).startsWith('temp_');
 
             return (
               <div key={msg._id} className={`msg-row ${isOwn ? 'msg-row--own' : 'msg-row--other'}`}>
                 {!isOwn && meta.isGroup && <span className="msg-sender">{senderName}</span>}
                 <div className={`msg-bubble ${isOwn ? 'msg-bubble--own' : ''}`}>
-                  {msg.image?.url &&
-                    (brokenImages.has(msg._id) ? (
-                      <div className="nb-badge" style={{ marginBottom: 6, background: 'var(--surface-alt)' }}>
-                        IMAGE UNAVAILABLE
-                      </div>
-                    ) : (
+                  {msg.replyTo && (
+                    <div className="msg-reply-quote">
+                      <strong>{msg.replyTo.sender?.name || 'User'}:</strong>{' '}
+                      {msg.replyTo.deletedAt
+                        ? 'Message deleted'
+                        : msg.replyTo.text || (msg.replyTo.image ? '[Image]' : '')}
+                    </div>
+                  )}
+                  {isDeleted ? (
+                    <p className="msg-deleted">Message deleted</p>
+                  ) : (
+                    <>
+                      {msg.image?.url &&
+                        (brokenImages.has(msg._id) ? (
+                          <button
+                            type="button"
+                            className="nb-badge"
+                            style={{ marginBottom: 6, background: 'var(--surface-alt)', cursor: 'pointer' }}
+                            onClick={() =>
+                              setBrokenImages((prev) => {
+                                const next = new Set(prev);
+                                next.delete(msg._id);
+                                return next;
+                              })
+                            }
+                          >
+                            IMAGE UNAVAILABLE (RETRY)
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            className="msg-image-btn"
+                            onClick={() =>
+                              setLightboxImage({
+                                url: msg.image.url,
+                                alt: msg.text ? `Attachment: ${msg.text}` : 'Shared image',
+                                caption: msg.text || '',
+                                senderName: isOwn ? 'You' : senderName,
+                                time: formatTimestamp(msg.createdAt),
+                              })
+                            }
+                            aria-label="View full size image"
+                          >
+                            <img
+                              className="msg-image"
+                              src={msg.image.url}
+                              alt={msg.text ? `Attachment: ${msg.text}` : 'Shared image'}
+                              loading="lazy"
+                              onLoad={() => {
+                                if (isNearBottomRef.current && listRef.current) {
+                                  listRef.current.scrollTop = listRef.current.scrollHeight;
+                                }
+                              }}
+                              onError={() =>
+                                setBrokenImages((prev) => new Set(prev).add(msg._id))
+                              }
+                            />
+                          </button>
+                        ))}
+                      {msg.text && <p className="msg-text">{msg.text}</p>}
+                    </>
+                  )}
+                </div>
+                <div className="msg-footer">
+                  <span className="msg-time">
+                    {msg.status === 'sending'
+                      ? 'SENDING...'
+                      : msg.status === 'failed'
+                        ? 'FAILED'
+                        : `${formatTimestamp(msg.createdAt)}${msg.editedAt ? ' (edited)' : ''}`}
+                  </span>
+                  {msg.status === 'failed' && (
+                    <button
+                      type="button"
+                      className="msg-action-btn"
+                      onClick={() =>
+                        sendTextMessage(activeConversationId, msg.text, {
+                          existingTempId: msg._id,
+                          replyTo: msg.replyTo,
+                        }).catch(() => {})
+                      }
+                    >
+                      RETRY
+                    </button>
+                  )}
+                  {!isTemp && !isDeleted && (
+                    <span className="msg-actions">
                       <button
                         type="button"
-                        className="msg-image-btn"
-                        onClick={() =>
-                          setLightboxImage({
-                            url: msg.image.url,
-                            alt: msg.text ? `Attachment: ${msg.text}` : 'Shared image',
-                            caption: msg.text || '',
-                            senderName: isOwn ? 'You' : senderName,
-                            time: formatTimestamp(msg.createdAt),
-                          })
-                        }
-                        aria-label="View full size image"
+                        className="msg-action-btn"
+                        onClick={() => {
+                          setEditingMsg(null);
+                          setReplyTarget(msg);
+                          textareaRef.current?.focus();
+                        }}
+                        aria-label="Reply to message"
+                        title="Reply"
                       >
-                        <img
-                          className="msg-image"
-                          src={msg.image.url}
-                          alt={msg.text ? `Attachment: ${msg.text}` : 'Shared image'}
-                          loading="lazy"
-                          onError={() =>
-                            setBrokenImages((prev) => new Set(prev).add(msg._id))
-                          }
-                        />
+                        <CornerUpLeft size={11} />
                       </button>
-                    ))}
-                  {msg.text && <p className="msg-text">{msg.text}</p>}
+                      {isOwn && msg.text && !msg.image?.url && (
+                        <button
+                          type="button"
+                          className="msg-action-btn"
+                          onClick={() => {
+                            setReplyTarget(null);
+                            setEditingMsg(msg);
+                            setText(msg.text);
+                            textRef.current = msg.text;
+                            textareaRef.current?.focus();
+                          }}
+                          aria-label="Edit message"
+                          title="Edit"
+                        >
+                          <Pencil size={11} />
+                        </button>
+                      )}
+                      {(isOwn || isAdmin) && (
+                        <button
+                          type="button"
+                          className="msg-action-btn"
+                          onClick={() => deleteMessage(activeConversationId, msg._id).catch(() => {})}
+                          aria-label="Delete message"
+                          title="Delete message"
+                        >
+                          <Trash2 size={11} />
+                        </button>
+                      )}
+                    </span>
+                  )}
                 </div>
-                <span className="msg-time">{formatTimestamp(msg.createdAt)}</span>
               </div>
             );
           })
+        )}
+        {hasUnreadBelow && (
+          <button
+            type="button"
+            className="nb-btn nb-btn--acid chat-jump-bottom"
+            onClick={() => {
+              if (listRef.current) {
+                listRef.current.scrollTop = listRef.current.scrollHeight;
+              }
+              setHasUnreadBelow(false);
+            }}
+          >
+            NEW MESSAGES ↓
+          </button>
         )}
       </div>
 
@@ -427,6 +625,34 @@ export function ChatWindow() {
         {sendError && (
           <div className="nb-error-banner" role="alert">
             {sendError}
+          </div>
+        )}
+
+        {(replyTarget || editingMsg) && (
+          <div className="chat-reply-bar">
+            <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+              {editingMsg
+                ? `EDITING: ${editingMsg.text}`
+                : `REPLYING TO ${replyTarget.sender?.name || 'User'}: ${
+                    replyTarget.text || '[Image]'
+                  }`}
+            </span>
+            <button
+              type="button"
+              className="nb-btn"
+              style={{ minHeight: 28, padding: '2px 8px' }}
+              onClick={() => {
+                if (editingMsg) {
+                  setEditingMsg(null);
+                  setText('');
+                  textRef.current = '';
+                }
+                setReplyTarget(null);
+              }}
+              aria-label="Cancel reply or edit"
+            >
+              <X size={14} />
+            </button>
           </div>
         )}
 
@@ -482,6 +708,7 @@ export function ChatWindow() {
             Message text
           </label>
           <textarea
+            ref={textareaRef}
             id="message-composer-input"
             className="chat-textarea"
             placeholder="Write a message..."
@@ -511,6 +738,8 @@ export function ChatWindow() {
           currentUserId={user?._id}
           onClose={() => setShowGroupInfo(false)}
           onAddMembers={addMembersToGroup}
+          onRenameGroup={renameGroup}
+          onRemoveMember={removeGroupMember}
         />
       )}
 

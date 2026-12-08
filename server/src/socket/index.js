@@ -1,10 +1,12 @@
 import { Server } from 'socket.io';
 import { corsOptionsDelegate } from '../config/cors.js';
+import { env } from '../config/env.js';
 import { verifyToken } from '../middleware/auth.js';
 import { User } from '../models/User.js';
-import { assertMembership } from '../services/conversationService.js';
+import { assertMembership, getContactUserIds } from '../services/conversationService.js';
 import { createMessage } from '../services/messageService.js';
 import { PresenceStore } from './presenceStore.js';
+import { logInfo } from '../utils/logger.js';
 
 const DEFAULT_TYPING_TIMEOUT_MS = 5000;
 
@@ -17,6 +19,24 @@ export function attachSocketServer(httpServer, app, options = {}) {
   const io = new Server(httpServer, {
     cors: corsOptionsDelegate,
   });
+
+  if (env.redisUrl) {
+    (async () => {
+      try {
+        const [{ createClient }, { createAdapter }] = await Promise.all([
+          import('redis'),
+          import('@socket.io/redis-adapter'),
+        ]);
+        const pubClient = createClient({ url: env.redisUrl });
+        const subClient = pubClient.duplicate();
+        await Promise.all([pubClient.connect(), subClient.connect()]);
+        io.adapter(createAdapter(pubClient, subClient));
+        logInfo('socket_redis_adapter_enabled');
+      } catch (err) {
+        logInfo('socket_redis_adapter_fallback', { reason: err?.message });
+      }
+    })();
+  }
 
   function clearUserTyping(conversationId, userId) {
     const cid = String(conversationId);
@@ -170,8 +190,13 @@ export function attachSocketServer(httpServer, app, options = {}) {
         return next(new Error('Authentication required'));
       }
       const payload = verifyToken(token);
-      const user = await User.findById(payload.sub).select('_id name email avatarColor');
+      const user = await User.findById(payload.sub)
+        .select('_id name email avatarColor tokenVersion')
+        .lean();
       if (!user) {
+        return next(new Error('Invalid or expired token'));
+      }
+      if (typeof payload.tv === 'number' && payload.tv !== (user.tokenVersion ?? 0)) {
         return next(new Error('Invalid or expired token'));
       }
       socket.user = {
@@ -180,6 +205,7 @@ export function attachSocketServer(httpServer, app, options = {}) {
         email: user.email,
         avatarColor: user.avatarColor,
       };
+      socket.tokenExp = payload.exp || null;
       next();
     } catch {
       next(new Error('Invalid or expired token'));
@@ -189,26 +215,47 @@ export function attachSocketServer(httpServer, app, options = {}) {
   io.on('connection', (socket) => {
     const userId = socket.user._id;
     const joinedTypingConvs = new Set();
+    const sendTimestamps = [];
+
+    const ensureTokenNotExpired = () => {
+      if (socket.tokenExp && Date.now() >= socket.tokenExp * 1000) {
+        socket.emit('auth:expired', { error: 'Session expired' });
+        socket.disconnect(true);
+        return false;
+      }
+      return true;
+    };
+
+    const getScopedOnlineIds = async () => {
+      const contactIds = await getContactUserIds(userId);
+      const contactSet = new Set(contactIds);
+      return presenceStore
+        .getOnlineUserIds()
+        .filter((id) => id === userId || contactSet.has(id));
+    };
 
     socket.join(`user:${userId}`);
     const becameOnline = presenceStore.addSocket(userId, socket.id);
-    socket.emit('presence:state', { onlineUserIds: presenceStore.getOnlineUserIds() });
-    if (becameOnline) {
-      socket.broadcast.emit('presence:update', { userId, isOnline: true });
-    }
 
-    socket.on('presence:sync', (ack) => {
-      const onlineUserIds = presenceStore.getOnlineUserIds();
-      socket.emit('presence:state', { onlineUserIds });
-      if (typeof ack === 'function') ack({ ok: true, onlineUserIds });
+    socket.on('presence:sync', async (payloadOrAck, maybeAck) => {
+      const ack = typeof payloadOrAck === 'function' ? payloadOrAck : maybeAck;
+      try {
+        const onlineUserIds = await getScopedOnlineIds();
+        socket.emit('presence:state', { onlineUserIds });
+        if (typeof ack === 'function') ack({ ok: true, onlineUserIds });
+      } catch {
+        if (typeof ack === 'function') ack({ ok: false, onlineUserIds: [] });
+      }
     });
 
     socket.on('conversation:join', async (payload, ack) => {
       try {
+        if (!ensureTokenNotExpired()) return;
         const conversationId = payload?.conversationId;
-        await assertMembership(conversationId, userId);
-        await socket.join(`conv:${conversationId}`);
-        if (typeof ack === 'function') ack({ ok: true, conversationId: String(conversationId) });
+        const conversation = await assertMembership(conversationId, userId);
+        const cid = String(conversation._id);
+        await socket.join(`conv:${cid}`);
+        if (typeof ack === 'function') ack({ ok: true, conversationId: cid });
       } catch (err) {
         if (typeof ack === 'function') {
           ack({ ok: false, error: err?.message || 'Unable to join conversation' });
@@ -229,28 +276,47 @@ export function attachSocketServer(httpServer, app, options = {}) {
 
     socket.on('message:send', async (payload, ack) => {
       try {
-        const { conversationId, text } = payload || {};
+        if (!ensureTokenNotExpired()) {
+          if (typeof ack === 'function') ack({ ok: false, error: 'Session expired' });
+          return;
+        }
+        if (process.env.NODE_ENV !== 'test') {
+          const now = Date.now();
+          while (sendTimestamps.length > 0 && now - sendTimestamps[0] > 10000) {
+            sendTimestamps.shift();
+          }
+          if (sendTimestamps.length >= 30) {
+            if (typeof ack === 'function') {
+              ack({ ok: false, error: 'Rate limit exceeded, please slow down' });
+            }
+            return;
+          }
+          sendTimestamps.push(now);
+        }
+        const { conversationId, text, replyTo, clientTempId } = payload || {};
         const { message, conversation } = await createMessage({
           conversationId,
           senderId: userId,
           text,
+          replyTo,
         });
 
+        const outgoing = clientTempId ? { ...message, clientTempId } : message;
         const cid = String(conversation._id);
         joinedTypingConvs.delete(cid);
         clearUserTyping(cid, userId);
 
-        io.to(`conv:${cid}`).emit('message:new', { message });
+        io.to(`conv:${cid}`).emit('message:new', { message: outgoing });
         for (const memberId of conversation.members) {
           io.to(`user:${memberId}`).emit('conversation:updated', {
             conversationId: cid,
-            lastMessage: message,
+            lastMessage: outgoing,
             lastActivityAt: message.createdAt,
             senderId: userId,
           });
         }
 
-        if (typeof ack === 'function') ack({ ok: true, message });
+        if (typeof ack === 'function') ack({ ok: true, message: outgoing });
       } catch (err) {
         if (typeof ack === 'function') {
           ack({ ok: false, error: err?.message || 'Failed to send message' });
@@ -290,7 +356,7 @@ export function attachSocketServer(httpServer, app, options = {}) {
       }
     });
 
-    socket.on('disconnect', () => {
+    socket.on('disconnect', async () => {
       for (const cid of joinedTypingConvs) {
         clearSocketTyping(cid, userId, socket.id);
       }
@@ -298,9 +364,31 @@ export function attachSocketServer(httpServer, app, options = {}) {
 
       const becameOffline = presenceStore.removeSocket(userId, socket.id);
       if (becameOffline) {
-        io.emit('presence:update', { userId, isOnline: false });
+        try {
+          const contactIds = await getContactUserIds(userId);
+          for (const contactId of contactIds) {
+            io.to(`user:${contactId}`).emit('presence:update', { userId, isOnline: false });
+          }
+        } catch {
+          // Ignore DB disconnect cleanup errors
+        }
       }
     });
+
+    (async () => {
+      try {
+        const scopedOnline = await getScopedOnlineIds();
+        socket.emit('presence:state', { onlineUserIds: scopedOnline });
+        if (becameOnline) {
+          const contactIds = await getContactUserIds(userId);
+          for (const contactId of contactIds) {
+            io.to(`user:${contactId}`).emit('presence:update', { userId, isOnline: true });
+          }
+        }
+      } catch {
+        socket.emit('presence:state', { onlineUserIds: [] });
+      }
+    })();
   });
 
   io.engine.on('close', () => {

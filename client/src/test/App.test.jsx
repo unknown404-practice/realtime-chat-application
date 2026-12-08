@@ -48,6 +48,6 @@ describe('Neo-Brutalist Chat Client', () => {
 
     fireEvent.change(screen.getByLabelText(/display name/i), { target: { value: 'A' } });
     fireEvent.click(screen.getByRole('button', { name: /create account/i }));
-    expect(screen.getByRole('alert')).toHaveTextContent(/at least 2 characters/i);
+    expect(screen.getByRole('alert')).toHaveTextContent(/between 2 and 60 characters/i);
   });
 });

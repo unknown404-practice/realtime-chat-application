@@ -7,6 +7,12 @@ export const apiClient = axios.create({
   timeout: 15000,
 });
 
+let unauthorizedHandler = null;
+
+export function setUnauthorizedHandler(fn) {
+  unauthorizedHandler = typeof fn === 'function' ? fn : null;
+}
+
 apiClient.interceptors.request.use((config) => {
   const token = localStorage.getItem('neochat_token');
   if (token) {
@@ -14,6 +20,19 @@ apiClient.interceptors.request.use((config) => {
   }
   return config;
 });
+
+apiClient.interceptors.response.use(
+  (response) => response,
+  (error) => {
+    const status = error?.response?.status;
+    const url = error?.config?.url || '';
+    const isAuthAttempt = url.includes('/auth/login') || url.includes('/auth/register');
+    if (status === 401 && !isAuthAttempt && unauthorizedHandler) {
+      unauthorizedHandler();
+    }
+    return Promise.reject(error);
+  }
+);
 
 export function getApiErrorMessage(err, fallback = 'Something went wrong') {
   return err?.response?.data?.error || err?.message || fallback;

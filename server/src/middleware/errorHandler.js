@@ -1,3 +1,5 @@
+import { logError } from '../utils/logger.js';
+
 export class AppError extends Error {
   constructor(message, statusCode = 500) {
     super(message);
@@ -9,7 +11,7 @@ export function notFoundHandler(_req, res) {
   res.status(404).json({ error: 'Route not found' });
 }
 
-export function errorHandler(err, _req, res, _next) {
+export function errorHandler(err, req, res, _next) {
   if (err?.name === 'MulterError') {
     if (err.code === 'LIMIT_FILE_SIZE') {
       return res.status(400).json({ error: 'Image exceeds maximum allowed file size' });
@@ -32,8 +34,11 @@ export function errorHandler(err, _req, res, _next) {
 
   const statusCode = err?.statusCode || 500;
   const message = statusCode >= 500 ? 'Internal server error' : err.message;
-  if (statusCode >= 500 && process.env.NODE_ENV !== 'test') {
-    console.error('[Server Error]', err);
+  if (statusCode >= 500) {
+    logError('unhandled_request_error', {
+      requestId: req?.id,
+      error: err?.message,
+    });
   }
   return res.status(statusCode).json({ error: message });
 }

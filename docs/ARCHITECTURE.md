@@ -1,57 +1,62 @@
-# Architecture Document (Target Design)
+# Architecture Document
 
-**Status:** Pre-Implementation Target Architecture (Greenfield Repository)
+**Status:** Implemented & Verified
 
 ## 1. High-Level System Flow
 
 ### REST Path
-`React/Vite Client (Axios + AuthContext)` -> `Express HTTP Server` -> `CORS & JSON Middleware` -> `Auth Middleware (JWT)` -> `Route / Controller` -> `Service Layer` -> `Mongoose Models` -> `MongoDB`
+`React/Vite Client (Axios + AuthContext)` -> `Express HTTP Server (X-Request-Id + Structured Logger)` -> `CORS & Helmet Middleware` -> `Auth Middleware (JWT + tokenVersion)` -> `Route / Controller` -> `Service Layer` -> `Mongoose Models` -> `MongoDB`
 
-### Real-Time Socket.io Path
-`React Socket.io Client` -> `Shared Node HTTP Server` -> `Socket.io Auth Middleware (JWT Handshake)` -> `Authorized Conversation Room (conv:<id>)` -> `Message / Presence / Typing Handlers` -> `Shared Message Service -> MongoDB` -> `Room / User Broadcast`
+### Real-Time Socket.IO Path
+`React Socket.IO Client` -> `Shared Node HTTP Server` -> `Socket.IO Auth Middleware (JWT + tokenVersion)` -> `Authorized Room (conv:<id>) & Personal Room (user:<id>)` -> `Rate-Limited Message / Presence / Typing Handlers` -> `Shared Message Service -> MongoDB` -> `Room / Co-Member Broadcast`
 
 ### Image Upload Path
-`React Composer (File Picker + Preview)` -> `POST /api/messages/upload (multipart/form-data)` -> `JWT Auth Middleware` -> `Conversation Membership Check` -> `Multer Memory Storage (MIME + Size + Magic-Byte Check)` -> `Cloudinary Upload Service` -> `Message Persistence (MongoDB)` -> `Socket.io Broadcast`
+`React Composer (File Picker + Preview)` -> `POST /api/conversations/:conversationId/messages/image (multipart/form-data)` -> `JWT Auth & Upload Rate Limiter` -> `Conversation Membership & Text Length Check` -> `Multer 2.x Memory Storage (MIME + Size + Full Magic-Byte Check)` -> `Cloudinary Upload Service (with rollback on DB error)` -> `Message Persistence (MongoDB)` -> `Socket.IO Broadcast`
 
-## 2. Planned Monorepo Structure
+## 2. Monorepo Structure
 
 ```text
 /
-├── client/                  # React + Vite frontend
+├── client/                  # React 19 + Vite 6 frontend
 │   ├── src/
-│   │   ├── api/             # Centralized Axios instance & API modules
-│   │   ├── components/      # Neo-Brutalist UI & chat components
-│   │   ├── context/         # AuthContext, ChatContext, SocketContext
-│   │   ├── hooks/           # Custom hooks (useViewport, useTyping, etc.)
-│   │   ├── pages/           # Login, Register, ChatShell
-│   │   └── styles/          # Design tokens (tokens.css) & global styles
-│   ├── index.html
+│   │   ├── api/             # Centralized Axios instance (401 interceptor) & API modules
+│   │   ├── components/      # Neo-Brutalist UI, ErrorBoundary, Modal & chat components
+│   │   ├── context/         # AuthContext, ChatContext (optimistic outbox), SocketContext
+│   │   ├── hooks/           # Custom hooks
+│   │   ├── pages/           # AuthPage, ChatShell
+│   │   ├── styles/          # Design tokens (tokens.css) & global styles
+│   │   └── test/            # Vitest + React Testing Library specs
+│   ├── eslint.config.js
+│   ├── nginx.conf
 │   ├── package.json
 │   ├── vite.config.js
 │   └── vercel.json          # SPA rewrite rules for Vercel
-├── server/                  # Node.js + Express + Socket.io backend
+├── server/                  # Node.js + Express + Socket.IO backend
 │   ├── src/
-│   │   ├── config/          # env, db, cloudinary
-│   │   ├── middleware/      # auth, errorHandler, upload, validate
-│   │   ├── models/          # User, Conversation, Message
-│   │   ├── routes/          # auth, users, conversations, messages, health
+│   │   ├── config/          # env, cors, db, cloudinary
+│   │   ├── middleware/      # auth, errorHandler, upload
+│   │   ├── models/          # User, Conversation, Message, ReadState
+│   │   ├── routes/          # auth, users, conversations, health
 │   │   ├── services/        # authService, conversationService, messageService, uploadService
-│   │   ├── socket/          # index.js, presenceStore.js, handlers
+│   │   ├── socket/          # index.js, presenceStore.js, typingTracker.js
+│   │   ├── utils/           # logger.js, errors.js
 │   │   ├── app.js           # Express app factory
-│   │   └── server.js        # HTTP + Socket.io server lifecycle & graceful shutdown
-│   ├── tests/               # Node/Vitest/Supertest integration & socket tests
+│   │   └── server.js        # HTTP + Socket.IO server lifecycle & idempotent shutdown
+│   ├── tests/               # Vitest + Supertest + MongoDB Memory Server tests
+│   ├── eslint.config.js
 │   ├── .env.example
 │   └── package.json
-├── docs/                    # Architecture, contracts, traceability, plans
+├── docs/                    # Architecture, contracts, traceability
 └── render.yaml              # Render web service blueprint
 ```
 
 ## 3. Data Model Summary
 
-- **User:** `name`, `email` (unique, normalized lowercase), `passwordHash` (bcrypt, `select: false`), `avatarColor` / `initials`, `timestamps`.
-- **Conversation:** `type` (`'direct' | 'group'`), `name` (for groups), `members` (`[ObjectId]` ref User), `directKey` (sparse unique canonical key `minId:maxId` for 1:1 deduplication), `admin` (`ObjectId` ref User, for groups), `lastMessage` (`ObjectId` ref Message), `lastActivityAt` (`Date`), `readStates` (`[{ userId, lastReadAt }]`), `timestamps`.
-- **Message:** `conversation` (`ObjectId` ref Conversation, indexed), `sender` (`ObjectId` ref User), `text` (`String`, trimmed, max 2000 chars), `image` (`{ url, publicId, width, height, format }` optional), `createdAt` / `updatedAt`.
+- **User:** `name` (indexed), `email` (unique, normalized lowercase), `passwordHash` (bcrypt, `select: false`), `tokenVersion` (`Number`, default `0`), `avatarColor` / `initials`, `timestamps`.
+- **Conversation:** `type` (`'direct' | 'group'`), `name` (for groups), `members` (`[ObjectId]` ref User), `directKey` (sparse unique canonical key `minId:maxId` for 1:1 deduplication), `admin` (`ObjectId` ref User, for groups), `lastMessage` (`ObjectId` ref Message), `lastActivityAt` (`Date`), `timestamps`.
+- **ReadState:** `conversation` (`ObjectId` ref Conversation), `user` (`ObjectId` ref User), `lastReadAt` (`Date`), unique compound index `{ conversation: 1, user: 1 }` for atomic `$max` upserts and batched `Message.aggregate` unread counts.
+- **Message:** `conversation` (`ObjectId` ref Conversation, indexed), `sender` (`ObjectId` ref User), `text` (`String`, trimmed, max 2000 chars), `image` (`{ url, publicId, width, height, format }` optional), `replyTo` (`ObjectId` ref Message, optional), `editedAt` (`Date`), `deletedAt` (`Date`), `createdAt` / `updatedAt`.
 
 ## 4. Scaling & Topology Note
 
-Presence tracking (`userId -> Set<socketId>`) will use an in-memory store suitable for a single Render Node.js instance. Multi-instance horizontal scaling would require a Redis Socket.io adapter and shared presence store, which is out of scope for the single-instance deployment target.
+Presence tracking (`userId -> Set<socketId>`) defaults to an in-memory store for single-instance deployments. When `REDIS_URL` is configured, Socket.IO attaches `@socket.io/redis-adapter` for multi-instance pub/sub fan-out.

@@ -100,6 +100,40 @@ describe('Module 5: Groups & Image Uploads', () => {
       .send({ text: 'Hey team!' });
     expect(bSend.status).toBe(201);
     expect(bSend.body.message.text).toBe('Hey team!');
+
+    // Admin A can rename group; non-admin B cannot
+    const nonAdminRename = await request(app)
+      .patch(`/api/conversations/${groupId}`)
+      .set('Authorization', `Bearer ${userB.token}`)
+      .send({ name: 'Hacked Name' });
+    expect(nonAdminRename.status).toBe(403);
+
+    const adminRename = await request(app)
+      .patch(`/api/conversations/${groupId}`)
+      .set('Authorization', `Bearer ${userA.token}`)
+      .send({ name: 'Design Crew' });
+    expect(adminRename.status).toBe(200);
+    expect(adminRename.body.conversation.name).toBe('Design Crew');
+
+    // Non-admin B cannot remove C, but C can leave (remove self)
+    const nonAdminRemove = await request(app)
+      .delete(`/api/conversations/${groupId}/members/${userC.user._id}`)
+      .set('Authorization', `Bearer ${userB.token}`);
+    expect(nonAdminRemove.status).toBe(403);
+
+    const selfLeave = await request(app)
+      .delete(`/api/conversations/${groupId}/members/${userC.user._id}`)
+      .set('Authorization', `Bearer ${userC.token}`);
+    expect(selfLeave.status).toBe(200);
+    expect(selfLeave.body.remainingMemberIds).not.toContain(userC.user._id);
+
+    // Admin A leaves -> admin promotes to remaining member
+    const adminLeave = await request(app)
+      .delete(`/api/conversations/${groupId}/members/${userA.user._id}`)
+      .set('Authorization', `Bearer ${userA.token}`);
+    expect(adminLeave.status).toBe(200);
+    expect(adminLeave.body.deleted).toBe(false);
+    expect(adminLeave.body.conversation.admin).toBeTruthy();
   });
 
   it('uploads a valid image via Multer + Cloudinary, broadcasts live, and rejects invalid/failed uploads', async () => {
@@ -181,5 +215,26 @@ describe('Module 5: Groups & Image Uploads', () => {
     expect(failUpload.status).toBe(502);
     const afterCount = await Message.countDocuments({ conversation: groupId });
     expect(afterCount).toBe(beforeCount);
+
+    // Oversized caption (>2000 chars) rejected BEFORE Cloudinary upload is called
+    const uploadSpy = vi.fn();
+    vi.spyOn(cloudinaryConfig, 'getCloudinaryClient').mockReturnValue({
+      uploader: { upload_stream: uploadSpy },
+    });
+    const longCaption = await request(app)
+      .post(`/api/conversations/${groupId}/messages/image`)
+      .set('Authorization', `Bearer ${userA.token}`)
+      .field('text', 'a'.repeat(2001))
+      .attach('image', VALID_PNG, { filename: 'photo.png', contentType: 'image/png' });
+    expect(longCaption.status).toBe(400);
+    expect(uploadSpy).not.toHaveBeenCalled();
+
+    // Unconfigured Cloudinary returns 503 without persisting message
+    vi.spyOn(cloudinaryConfig, 'getCloudinaryClient').mockReturnValue(null);
+    const unconfigured = await request(app)
+      .post(`/api/conversations/${groupId}/messages/image`)
+      .set('Authorization', `Bearer ${userA.token}`)
+      .attach('image', VALID_PNG, { filename: 'photo.png', contentType: 'image/png' });
+    expect(unconfigured.status).toBe(503);
   });
 });

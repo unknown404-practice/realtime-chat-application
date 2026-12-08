@@ -19,16 +19,16 @@ export function AuthPage({ mode = 'login' }) {
     e.preventDefault();
     setError('');
 
-    if (isRegister && name.trim().length < 2) {
-      setError('Name must be at least 2 characters.');
+    if (isRegister && (name.trim().length < 2 || name.trim().length > 60)) {
+      setError('Name must be between 2 and 60 characters.');
       return;
     }
-    if (!email.trim()) {
-      setError('Email is required.');
+    if (!email.trim() || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim())) {
+      setError('Valid email is required.');
       return;
     }
-    if (password.length < 6) {
-      setError('Password must be at least 6 characters.');
+    if (password.length < 6 || password.length > 128) {
+      setError('Password must be between 6 and 128 characters.');
       return;
     }
 

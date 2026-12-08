@@ -1,6 +1,7 @@
 import mongoose from 'mongoose';
 import { Conversation, buildDirectKey } from '../models/Conversation.js';
 import { Message } from '../models/Message.js';
+import { ReadState } from '../models/ReadState.js';
 import { User } from '../models/User.js';
 import { AppError } from '../middleware/errorHandler.js';
 import { deleteCloudinaryImages } from './uploadService.js';
@@ -24,16 +25,85 @@ export async function assertMembership(conversationId, userId) {
   return conversation;
 }
 
+export async function getContactUserIds(userId) {
+  const members = await Conversation.distinct('members', { members: userId });
+  return members.map((id) => String(id)).filter((id) => id !== String(userId));
+}
+
+export async function upsertReadState(conversationId, userId, lastReadAt = new Date()) {
+  return ReadState.findOneAndUpdate(
+    { conversation: conversationId, user: userId },
+    { $max: { lastReadAt } },
+    { upsert: true, new: true }
+  );
+}
+
 export async function computeUnreadCount(conversation, userId) {
-  const readEntry = (conversation.readStates || []).find(
+  const readState = await ReadState.findOne({
+    conversation: conversation._id,
+    user: userId,
+  }).lean();
+  const legacyEntry = (conversation.readStates || []).find(
     (rs) => String(rs.userId) === String(userId)
   );
-  const lastReadAt = readEntry?.lastReadAt || new Date(0);
+  const lastReadAt = readState?.lastReadAt || legacyEntry?.lastReadAt || new Date(0);
   return Message.countDocuments({
     conversation: conversation._id,
     sender: { $ne: userId },
     createdAt: { $gt: lastReadAt },
   });
+}
+
+async function computeUnreadCountsBatch(conversations, userId) {
+  if (!conversations.length) return new Map();
+
+  const convIds = conversations.map((c) => c._id);
+  const readStates = await ReadState.find({
+    conversation: { $in: convIds },
+    user: userId,
+  }).lean();
+
+  const readMap = new Map(readStates.map((rs) => [String(rs.conversation), rs.lastReadAt]));
+  const userOid = new mongoose.Types.ObjectId(String(userId));
+
+  const branches = conversations.map((conv) => {
+    const cidStr = String(conv._id);
+    const legacyEntry = (conv.readStates || []).find(
+      (rs) => String(rs.userId) === String(userId)
+    );
+    const lastReadAt = readMap.get(cidStr) || legacyEntry?.lastReadAt || new Date(0);
+    return {
+      case: { $eq: ['$conversation', conv._id] },
+      then: { $gt: ['$createdAt', lastReadAt] },
+    };
+  });
+
+  const rows = await Message.aggregate([
+    {
+      $match: {
+        conversation: { $in: convIds },
+        sender: { $ne: userOid },
+      },
+    },
+    {
+      $match: {
+        $expr: {
+          $switch: {
+            branches,
+            default: false,
+          },
+        },
+      },
+    },
+    {
+      $group: {
+        _id: '$conversation',
+        count: { $sum: 1 },
+      },
+    },
+  ]);
+
+  return new Map(rows.map((r) => [String(r._id), r.count]));
 }
 
 export async function formatConversationForUser(conversationDoc, userId) {
@@ -51,9 +121,19 @@ export async function formatConversationForUser(conversationDoc, userId) {
   return { ...populated, unreadCount };
 }
 
-export async function listUserConversations(userId) {
-  const conversations = await Conversation.find({ members: userId })
+export async function listUserConversations(userId, { limit = 50, before } = {}) {
+  const safeLimit = Math.min(Math.max(Number(limit) || 50, 1), 100);
+  const filter = { members: userId };
+  if (before) {
+    const beforeDate = new Date(before);
+    if (!Number.isNaN(beforeDate.getTime())) {
+      filter.lastActivityAt = { $lt: beforeDate };
+    }
+  }
+
+  const conversations = await Conversation.find(filter)
     .sort({ lastActivityAt: -1, updatedAt: -1 })
+    .limit(safeLimit)
     .populate('members', '_id name email avatarColor')
     .populate('admin', '_id name email avatarColor')
     .populate({
@@ -62,14 +142,11 @@ export async function listUserConversations(userId) {
     })
     .lean();
 
-  const withUnread = await Promise.all(
-    conversations.map(async (conv) => ({
-      ...conv,
-      unreadCount: await computeUnreadCount(conv, userId),
-    }))
-  );
-
-  return withUnread;
+  const unreadMap = await computeUnreadCountsBatch(conversations, userId);
+  return conversations.map((conv) => ({
+    ...conv,
+    unreadCount: unreadMap.get(String(conv._id)) || 0,
+  }));
 }
 
 export async function findOrCreateDirectConversation(currentUserId, targetUserId) {
@@ -101,11 +178,11 @@ export async function findOrCreateDirectConversation(currentUserId, targetUserId
       members: [currentUserId, targetUserId],
       directKey,
       lastActivityAt: now,
-      readStates: [
-        { userId: currentUserId, lastReadAt: now },
-        { userId: targetUserId, lastReadAt: new Date(0) },
-      ],
     });
+    await Promise.all([
+      upsertReadState(createdConv._id, currentUserId, now),
+      upsertReadState(createdConv._id, targetUserId, new Date(0)),
+    ]);
     return {
       conversation: await formatConversationForUser(createdConv, currentUserId),
       created: true,
@@ -127,18 +204,7 @@ export async function findOrCreateDirectConversation(currentUserId, targetUserId
 export async function markConversationRead(conversationId, userId) {
   await assertMembership(conversationId, userId);
   const now = new Date();
-
-  const updated = await Conversation.findOneAndUpdate(
-    { _id: conversationId, 'readStates.userId': userId },
-    { $set: { 'readStates.$.lastReadAt': now } },
-    { new: true }
-  );
-
-  if (!updated) {
-    await Conversation.findByIdAndUpdate(conversationId, {
-      $push: { readStates: { userId, lastReadAt: now } },
-    });
-  }
+  await upsertReadState(conversationId, userId, now);
 
   return { conversationId: String(conversationId), lastReadAt: now.toISOString(), unreadCount: 0 };
 }
@@ -168,19 +234,19 @@ export async function createGroupConversation(creatorId, { name, memberIds }) {
   }
 
   const now = new Date();
-  const readStates = uniqueIds.map((uid) => ({
-    userId: uid,
-    lastReadAt: String(uid) === String(creatorId) ? now : new Date(0),
-  }));
-
   const group = await Conversation.create({
     type: 'group',
     name: trimmedName,
     members: uniqueIds,
     admin: creatorId,
     lastActivityAt: now,
-    readStates,
   });
+
+  await Promise.all(
+    uniqueIds.map((uid) =>
+      upsertReadState(group._id, uid, String(uid) === String(creatorId) ? now : new Date(0))
+    )
+  );
 
   return formatConversationForUser(group, creatorId);
 }
@@ -213,12 +279,8 @@ export async function addGroupMembers(conversationId, actorId, memberIds) {
 
     await Conversation.findByIdAndUpdate(conversationId, {
       $addToSet: { members: { $each: newIds } },
-      $push: {
-        readStates: {
-          $each: newIds.map((uid) => ({ userId: uid, lastReadAt: new Date(0) })),
-        },
-      },
     });
+    await Promise.all(newIds.map((uid) => upsertReadState(conversationId, uid, new Date(0))));
   }
 
   const updated = await Conversation.findById(conversationId);
@@ -237,6 +299,19 @@ export async function deleteConversation(conversationId, actorId) {
     }
   }
 
+  const deletedId = String(conversation._id);
+  const memberIds = conversation.members.map((m) => String(m));
+  const deleteFilter = {
+    _id: conversation._id,
+    members: actorId,
+    ...(conversation.type === 'group' ? { admin: actorId } : {}),
+  };
+
+  const deleted = await Conversation.findOneAndDelete(deleteFilter);
+  if (!deleted) {
+    throw new AppError('Conversation not found', 404);
+  }
+
   const imageMessages = await Message.find({
     conversation: conversation._id,
     'image.publicId': { $exists: true, $ne: null },
@@ -245,14 +320,10 @@ export async function deleteConversation(conversationId, actorId) {
     .lean();
 
   const publicIds = imageMessages.map((m) => m.image?.publicId).filter(Boolean);
-  const memberIds = conversation.members.map((m) => String(m));
-  const deletedId = String(conversation._id);
-
-  const deleted = await Conversation.findByIdAndDelete(conversation._id);
-  if (!deleted) {
-    throw new AppError('Conversation not found', 404);
-  }
-  await Message.deleteMany({ conversation: conversation._id });
+  await Promise.all([
+    Message.deleteMany({ conversation: conversation._id }),
+    ReadState.deleteMany({ conversation: conversation._id }),
+  ]);
 
   // Best-effort external asset cleanup after DB deletion succeeds
   await deleteCloudinaryImages(publicIds).catch(() => {});
@@ -261,5 +332,95 @@ export async function deleteConversation(conversationId, actorId) {
     conversationId: deletedId,
     memberIds,
     type: conversation.type,
+  };
+}
+
+export async function renameGroupConversation(conversationId, actorId, name) {
+  const conversation = await assertMembership(conversationId, actorId);
+  if (conversation.type !== 'group') {
+    throw new AppError('Only group conversations can be renamed', 400);
+  }
+  if (String(conversation.admin) !== String(actorId)) {
+    throw new AppError('Only the group admin can rename this group', 403);
+  }
+  const trimmedName = typeof name === 'string' ? name.trim() : '';
+  if (!trimmedName || trimmedName.length < 2 || trimmedName.length > 80) {
+    throw new AppError('Group name must be between 2 and 80 characters', 400);
+  }
+
+  await Conversation.findByIdAndUpdate(conversation._id, { $set: { name: trimmedName } });
+  const updated = await Conversation.findById(conversation._id);
+  return formatConversationForUser(updated, actorId);
+}
+
+export async function removeGroupMember(conversationId, actorId, targetUserId) {
+  if (!isValidObjectId(targetUserId)) {
+    throw new AppError('Invalid target user ID', 400);
+  }
+  const conversation = await assertMembership(conversationId, actorId);
+  if (conversation.type !== 'group') {
+    throw new AppError('Members can only be removed from group conversations', 400);
+  }
+
+  const isSelf = String(actorId) === String(targetUserId);
+  const isAdmin = String(conversation.admin) === String(actorId);
+  if (!isSelf && !isAdmin) {
+    throw new AppError('Only the group admin can remove other members', 403);
+  }
+
+  const isTargetMember = conversation.members.some((m) => String(m) === String(targetUserId));
+  if (!isTargetMember) {
+    throw new AppError('User is not a member of this group', 404);
+  }
+
+  const remainingMembers = conversation.members
+    .map((m) => String(m))
+    .filter((id) => id !== String(targetUserId));
+
+  // If the last member leaves, delete the entire group cleanly
+  if (remainingMembers.length === 0) {
+    const deleted = await Conversation.findOneAndDelete({ _id: conversation._id });
+    if (deleted) {
+      const imageMessages = await Message.find({
+        conversation: conversation._id,
+        'image.publicId': { $exists: true, $ne: null },
+      })
+        .select('image.publicId')
+        .lean();
+      const publicIds = imageMessages.map((m) => m.image?.publicId).filter(Boolean);
+      await Promise.all([
+        Message.deleteMany({ conversation: conversation._id }),
+        ReadState.deleteMany({ conversation: conversation._id }),
+      ]);
+      await deleteCloudinaryImages(publicIds).catch(() => {});
+    }
+    return {
+      deleted: true,
+      conversationId: String(conversation._id),
+      removedUserId: String(targetUserId),
+      remainingMemberIds: [],
+      conversation: null,
+    };
+  }
+
+  const nextAdmin =
+    String(conversation.admin) === String(targetUserId)
+      ? remainingMembers[0]
+      : conversation.admin;
+
+  await Conversation.findByIdAndUpdate(conversation._id, {
+    $pull: { members: targetUserId },
+    $set: { admin: nextAdmin },
+  });
+  await ReadState.deleteOne({ conversation: conversation._id, user: targetUserId });
+
+  const updated = await Conversation.findById(conversation._id);
+  const formatted = await formatConversationForUser(updated, remainingMembers[0]);
+  return {
+    deleted: false,
+    conversationId: String(conversation._id),
+    removedUserId: String(targetUserId),
+    remainingMemberIds: remainingMembers,
+    conversation: formatted,
   };
 }

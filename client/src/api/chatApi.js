@@ -16,24 +16,29 @@ export const conversationsApi = {
   findOrCreateDirect: (targetUserId) =>
     apiClient.post('/conversations/direct', { targetUserId }).then((r) => r.data),
   createGroup: (payload) => apiClient.post('/conversations/group', payload).then((r) => r.data),
+  renameGroup: (id, name) => apiClient.patch(`/conversations/${id}`, { name }).then((r) => r.data),
   addGroupMembers: (id, memberIds) =>
     apiClient.post(`/conversations/${id}/members`, { memberIds }).then((r) => r.data),
-  deleteConversation: (id) =>
-    apiClient.delete(`/conversations/${id}`).then((r) => r.data),
+  removeGroupMember: (id, userId) =>
+    apiClient.delete(`/conversations/${id}/members/${userId}`).then((r) => r.data),
+  deleteConversation: (id) => apiClient.delete(`/conversations/${id}`).then((r) => r.data),
   markRead: (id) => apiClient.post(`/conversations/${id}/read`).then((r) => r.data),
   getMessages: (id, { before, limit = 30 } = {}) =>
     apiClient
       .get(`/conversations/${id}/messages`, { params: { before, limit } })
       .then((r) => r.data),
-  sendMessage: (id, text) =>
-    apiClient.post(`/conversations/${id}/messages`, { text }).then((r) => r.data),
+  sendMessage: (id, text, extra = {}) =>
+    apiClient.post(`/conversations/${id}/messages`, { text, ...extra }).then((r) => r.data),
+  editMessage: (convId, messageId, text) =>
+    apiClient.patch(`/conversations/${convId}/messages/${messageId}`, { text }).then((r) => r.data),
+  deleteMessage: (convId, messageId) =>
+    apiClient.delete(`/conversations/${convId}/messages/${messageId}`).then((r) => r.data),
   sendImageMessage: (id, file, text = '', onUploadProgress) => {
     const formData = new FormData();
     formData.append('image', file);
     if (text) formData.append('text', text);
     return apiClient
       .post(`/conversations/${id}/messages/image`, formData, {
-        headers: { 'Content-Type': 'multipart/form-data' },
         onUploadProgress,
       })
       .then((r) => r.data);

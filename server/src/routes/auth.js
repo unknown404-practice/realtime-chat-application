@@ -37,7 +37,7 @@ router.post('/register', authLimiter, async (req, res, next) => {
 
     const passwordHash = await bcrypt.hash(password, 10);
     const user = await User.create({ name, email, passwordHash });
-    const token = signToken(user._id);
+    const token = signToken(user._id, user.tokenVersion ?? 0);
 
     return res.status(201).json({ token, user: user.toJSON() });
   } catch (err) {
@@ -64,7 +64,7 @@ router.post('/login', authLimiter, async (req, res, next) => {
       return res.status(401).json({ error: 'Invalid email or password' });
     }
 
-    const token = signToken(user._id);
+    const token = signToken(user._id, user.tokenVersion ?? 0);
     return res.status(200).json({ token, user: user.toJSON() });
   } catch (err) {
     next(err);
@@ -72,7 +72,7 @@ router.post('/login', authLimiter, async (req, res, next) => {
 });
 
 router.get('/me', requireAuth, (req, res) => {
-  return res.status(200).json({ user: req.user.toJSON() });
+  return res.status(200).json({ user: req.user });
 });
 
 export default router;

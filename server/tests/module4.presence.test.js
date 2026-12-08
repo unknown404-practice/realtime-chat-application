@@ -54,30 +54,43 @@ afterAll(async () => {
 });
 
 describe('Module 4: Presence, Typing & Unread Counts', () => {
-  it('tracks multi-socket presence without marking user offline on first disconnect', async () => {
+  it('tracks multi-socket presence without marking user offline on first disconnect and scopes presence to contacts', async () => {
+    // Create a DM between A and B so they are contacts; C has no shared conversation with A
+    await request(app)
+      .post('/api/conversations/direct')
+      .set('Authorization', `Bearer ${userA.token}`)
+      .send({ targetUserId: userB.user._id });
+
     const sockB = await connectClient(userB.token);
-    const events = [];
+    const sockC = await connectClient(userC.token);
+    const eventsB = [];
+    const eventsC = [];
     sockB.on('presence:update', (ev) => {
-      if (ev.userId === userA.user._id) events.push(ev);
+      if (ev.userId === userA.user._id) eventsB.push(ev);
+    });
+    sockC.on('presence:update', (ev) => {
+      if (ev.userId === userA.user._id) eventsC.push(ev);
     });
 
     const sockA1 = await connectClient(userA.token);
     const sockA2 = await connectClient(userA.token);
 
-    await new Promise((r) => setTimeout(r, 50));
-    expect(events.filter((e) => e.isOnline)).toHaveLength(1);
+    await new Promise((r) => setTimeout(r, 60));
+    expect(eventsB.filter((e) => e.isOnline)).toHaveLength(1);
+    expect(eventsC).toHaveLength(0);
 
     // Disconnect first socket -> A should still be online
     sockA1.disconnect();
-    await new Promise((r) => setTimeout(r, 50));
-    expect(events.filter((e) => !e.isOnline)).toHaveLength(0);
+    await new Promise((r) => setTimeout(r, 60));
+    expect(eventsB.filter((e) => !e.isOnline)).toHaveLength(0);
 
     // Disconnect second socket -> A becomes offline
     sockA2.disconnect();
-    await new Promise((r) => setTimeout(r, 50));
-    expect(events.filter((e) => !e.isOnline)).toHaveLength(1);
+    await new Promise((r) => setTimeout(r, 60));
+    expect(eventsB.filter((e) => !e.isOnline)).toHaveLength(1);
 
     sockB.disconnect();
+    sockC.disconnect();
   });
 
   it('scopes typing events to conversation and clears on disconnect', async () => {
@@ -188,8 +201,9 @@ describe('Module 4: Presence, Typing & Unread Counts', () => {
       const syncRes = await new Promise((resolve) => sockB.emit('presence:sync', resolve));
       expect(syncRes.ok).toBe(true);
       expect(syncRes.onlineUserIds).toEqual(
-        expect.arrayContaining([userA.user._id, userB.user._id, userC.user._id])
+        expect.arrayContaining([userA.user._id, userB.user._id])
       );
+      expect(syncRes.onlineUserIds).not.toContain(userC.user._id);
     } finally {
       sockA.disconnect();
       sockB.disconnect();

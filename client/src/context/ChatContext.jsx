@@ -7,11 +7,27 @@ import { useSocket } from './SocketContext.jsx';
 const ChatContext = createContext(null);
 const TYPING_STALE_MS = 6000;
 
+function makeTempId() {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return `temp_${crypto.randomUUID()}`;
+  }
+  return `temp_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+}
+
 function mergeUniqueMessages(existing = [], incoming = [], prepend = false) {
   const byId = new Map();
+  const tempIdsToRemove = new Set();
+  for (const msg of incoming) {
+    if (msg?.clientTempId && msg?._id && !String(msg._id).startsWith('temp_')) {
+      tempIdsToRemove.add(msg.clientTempId);
+    }
+  }
   const ordered = prepend ? [...incoming, ...existing] : [...existing, ...incoming];
   for (const msg of ordered) {
     if (msg && msg._id) {
+      if (tempIdsToRemove.has(msg._id) || (String(msg._id).startsWith('temp_') && tempIdsToRemove.has(msg.clientTempId))) {
+        continue;
+      }
       byId.set(msg._id, msg);
     }
   }
@@ -41,7 +57,20 @@ export function ChatProvider({ children }) {
   const [typingByConv, setTypingByConv] = useState({});
   const typingTimersRef = useRef(new Map());
   const activeConvRef = useRef(null);
-  activeConvRef.current = activeConversationId;
+  const wasDisconnectedRef = useRef(false);
+
+  useEffect(() => {
+    activeConvRef.current = activeConversationId;
+  }, [activeConversationId]);
+
+  // Update document.title with total unread count
+  useEffect(() => {
+    const totalUnread = conversations.reduce((sum, c) => sum + (c.unreadCount || 0), 0);
+    document.title =
+      totalUnread > 0
+        ? `(${totalUnread}) BRUTALCHAT // Real-Time Messaging`
+        : 'BRUTALCHAT // Real-Time Messaging';
+  }, [conversations]);
 
   const clearTypingTimer = useCallback((cid, uid) => {
     const key = `${cid}:${uid}`;
@@ -119,23 +148,36 @@ export function ChatProvider({ children }) {
   // Rejoin active room & reconcile on socket reconnect; clear stale typing on disconnect
   useEffect(() => {
     if (!socket || connectionStatus !== 'connected') {
+      wasDisconnectedRef.current = true;
       clearAllTypingTimers();
       setTypingByConv({});
       return;
     }
-    fetchConversations();
+    const isReconnect = wasDisconnectedRef.current;
+    wasDisconnectedRef.current = false;
+    if (isReconnect) {
+      fetchConversations();
+    }
     const activeId = activeConvRef.current;
     if (activeId) {
       socket.emit('conversation:join', { conversationId: activeId });
-      conversationsApi
-        .getMessages(activeId, { limit: 30 })
-        .then((page) => {
-          setMessagesByConv((prev) => ({
-            ...prev,
-            [activeId]: mergeUniqueMessages(prev[activeId], page.messages || []),
-          }));
-        })
-        .catch(() => {});
+      if (isReconnect) {
+        conversationsApi
+          .getMessages(activeId, { limit: 30 })
+          .then((page) => {
+            setMessagesByConv((prev) => ({
+              ...prev,
+              [activeId]: mergeUniqueMessages(prev[activeId], page.messages || []),
+            }));
+            return conversationsApi.markRead(activeId);
+          })
+          .then(() => {
+            setConversations((prev) =>
+              prev.map((c) => (c._id === activeId ? { ...c, unreadCount: 0 } : c))
+            );
+          })
+          .catch(() => {});
+      }
     }
   }, [socket, connectionStatus, fetchConversations, clearAllTypingTimers]);
 
@@ -174,12 +216,11 @@ export function ChatProvider({ children }) {
         const current = prev[idx];
         const isViewing = activeConvRef.current === conversationId;
         const isSelf = String(senderId) === String(user?._id);
-        const nextUnread =
-          conversation?.unreadCount !== undefined
-            ? conversation.unreadCount
-            : isViewing || isSelf
-              ? 0
-              : (current.unreadCount || 0) + (lastMessage ? 1 : 0);
+        const nextUnread = lastMessage
+          ? isViewing || isSelf
+            ? 0
+            : (current.unreadCount || 0) + 1
+          : current.unreadCount || 0;
 
         const updated = {
           ...(conversation || current),
@@ -187,6 +228,10 @@ export function ChatProvider({ children }) {
           lastActivityAt: lastActivityAt || current.lastActivityAt,
           unreadCount: nextUnread,
         };
+        const shouldReorder = Boolean(lastMessage || (lastActivityAt && lastActivityAt !== current.lastActivityAt));
+        if (!shouldReorder) {
+          return prev.map((c) => (c._id === conversationId ? updated : c));
+        }
         const rest = prev.filter((c) => c._id !== conversationId);
         return [updated, ...rest];
       });
@@ -280,7 +325,17 @@ export function ChatProvider({ children }) {
       });
     };
 
+    const handleMessagePatched = ({ message }) => {
+      const cid = String(message.conversation);
+      setMessagesByConv((prev) => ({
+        ...prev,
+        [cid]: (prev[cid] || []).map((m) => (m._id === message._id ? message : m)),
+      }));
+    };
+
     socket.on('message:new', handleNewMessage);
+    socket.on('message:updated', handleMessagePatched);
+    socket.on('message:deleted', handleMessagePatched);
     socket.on('conversation:updated', handleConversationUpdated);
     socket.on('conversation:created', handleConversationCreated);
     socket.on('conversation:read', handleConversationRead);
@@ -290,6 +345,8 @@ export function ChatProvider({ children }) {
 
     return () => {
       socket.off('message:new', handleNewMessage);
+      socket.off('message:updated', handleMessagePatched);
+      socket.off('message:deleted', handleMessagePatched);
       socket.off('conversation:updated', handleConversationUpdated);
       socket.off('conversation:created', handleConversationCreated);
       socket.off('conversation:read', handleConversationRead);
@@ -324,10 +381,13 @@ export function ChatProvider({ children }) {
           ...prev,
           [conversationId]: mergeUniqueMessages(prev[conversationId], page.messages || []),
         }));
-        setPaginationByConv((prev) => ({
-          ...prev,
-          [conversationId]: { hasMore: page.hasMore, nextCursor: page.nextCursor },
-        }));
+        setPaginationByConv((prev) => {
+          if (prev[conversationId]) return prev;
+          return {
+            ...prev,
+            [conversationId]: { hasMore: page.hasMore, nextCursor: page.nextCursor },
+          };
+        });
 
         await conversationsApi.markRead(conversationId);
         setConversations((prev) =>
@@ -371,30 +431,106 @@ export function ChatProvider({ children }) {
   }, [paginationByConv, loadingOlder]);
 
   const sendTextMessage = useCallback(
-    async (conversationId, text) => {
-      if (socket && connectionStatus === 'connected') {
-        const ack = await new Promise((resolve) => {
-          socket.emit('message:send', { conversationId, text }, (res) => resolve(res));
-        });
-        if (!ack?.ok) {
-          throw new Error(ack?.error || 'Failed to send message');
-        }
-        setMessagesByConv((prev) => ({
-          ...prev,
-          [conversationId]: mergeUniqueMessages(prev[conversationId], [ack.message]),
-        }));
-        return ack.message;
-      }
+    async (conversationId, text, options = {}) => {
+      const clientTempId = options.existingTempId || makeTempId();
+      const replyTo = options.replyTo?._id || options.replyTo || null;
+      const optimisticMsg = {
+        _id: clientTempId,
+        clientTempId,
+        conversation: conversationId,
+        sender: user || { _id: 'me', name: 'You' },
+        text,
+        replyTo: options.replyTo && typeof options.replyTo === 'object' ? options.replyTo : null,
+        createdAt: new Date().toISOString(),
+        status: 'sending',
+      };
 
-      const data = await conversationsApi.sendMessage(conversationId, text);
       setMessagesByConv((prev) => ({
         ...prev,
-        [conversationId]: mergeUniqueMessages(prev[conversationId], [data.message]),
+        [conversationId]: mergeUniqueMessages(
+          (prev[conversationId] || []).filter((m) => m._id !== clientTempId),
+          [optimisticMsg]
+        ),
       }));
-      return data.message;
+
+      try {
+        if (socket && connectionStatus === 'connected') {
+          try {
+            const ack = await new Promise((resolve, reject) => {
+              const timer = setTimeout(() => reject(new Error('SOCKET_ACK_TIMEOUT')), 8000);
+              const onDisconnect = () => {
+                clearTimeout(timer);
+                reject(new Error('SOCKET_DISCONNECTED'));
+              };
+              socket.once('disconnect', onDisconnect);
+              socket.emit(
+                'message:send',
+                { conversationId, text, replyTo, clientTempId },
+                (res) => {
+                  clearTimeout(timer);
+                  socket.off('disconnect', onDisconnect);
+                  resolve(res);
+                }
+              );
+            });
+            if (!ack?.ok) {
+              throw new Error(ack?.error || 'Failed to send message');
+            }
+            setMessagesByConv((prev) => ({
+              ...prev,
+              [conversationId]: mergeUniqueMessages(prev[conversationId], [ack.message]),
+            }));
+            return ack.message;
+          } catch (err) {
+            if (err?.message !== 'SOCKET_ACK_TIMEOUT' && err?.message !== 'SOCKET_DISCONNECTED') {
+              throw err;
+            }
+          }
+        }
+
+        const data = await conversationsApi.sendMessage(conversationId, text, {
+          replyTo,
+          clientTempId,
+        });
+        setMessagesByConv((prev) => ({
+          ...prev,
+          [conversationId]: mergeUniqueMessages(prev[conversationId], [data.message]),
+        }));
+        return data.message;
+      } catch (err) {
+        setMessagesByConv((prev) => ({
+          ...prev,
+          [conversationId]: (prev[conversationId] || []).map((m) =>
+            m._id === clientTempId ? { ...m, status: 'failed' } : m
+          ),
+        }));
+        throw err;
+      }
     },
-    [socket, connectionStatus]
+    [socket, connectionStatus, user]
   );
+
+  const editMessage = useCallback(async (conversationId, messageId, text) => {
+    const data = await conversationsApi.editMessage(conversationId, messageId, text);
+    setMessagesByConv((prev) => ({
+      ...prev,
+      [conversationId]: (prev[conversationId] || []).map((m) =>
+        m._id === data.message._id ? data.message : m
+      ),
+    }));
+    return data.message;
+  }, []);
+
+  const deleteMessage = useCallback(async (conversationId, messageId) => {
+    const data = await conversationsApi.deleteMessage(conversationId, messageId);
+    setMessagesByConv((prev) => ({
+      ...prev,
+      [conversationId]: (prev[conversationId] || []).map((m) =>
+        m._id === data.message._id ? data.message : m
+      ),
+    }));
+    return data.message;
+  }, []);
 
   const sendImageMessage = useCallback(async (conversationId, file, text, onProgress) => {
     try {
@@ -405,7 +541,7 @@ export function ChatProvider({ children }) {
       }));
       return data.message;
     } catch (err) {
-      throw new Error(getApiErrorMessage(err, 'Failed to upload image'));
+      throw new Error(getApiErrorMessage(err, 'Failed to upload image'), { cause: err });
     }
   }, []);
 
@@ -443,6 +579,32 @@ export function ChatProvider({ children }) {
     setConversations((prev) => prev.map((c) => (c._id === updated._id ? updated : c)));
     return updated;
   }, []);
+
+  const renameGroup = useCallback(async (conversationId, name) => {
+    const data = await conversationsApi.renameGroup(conversationId, name);
+    const updated = data.conversation;
+    setConversations((prev) => prev.map((c) => (c._id === updated._id ? updated : c)));
+    return updated;
+  }, []);
+
+  const removeGroupMember = useCallback(
+    async (conversationId, targetUserId) => {
+      const data = await conversationsApi.removeGroupMember(conversationId, targetUserId);
+      const isSelf = String(targetUserId) === String(user?._id);
+      if (data.deleted || isSelf) {
+        setConversations((prev) => prev.filter((c) => String(c._id) !== String(conversationId)));
+        if (String(activeConvRef.current) === String(conversationId)) {
+          setActiveConversationId(null);
+        }
+      } else if (data.conversation) {
+        setConversations((prev) =>
+          prev.map((c) => (String(c._id) === String(conversationId) ? data.conversation : c))
+        );
+      }
+      return data;
+    },
+    [user?._id]
+  );
 
   const deleteConversation = useCallback(
     async (conversationId) => {
@@ -511,9 +673,13 @@ export function ChatProvider({ children }) {
         loadOlderMessages,
         sendTextMessage,
         sendImageMessage,
+        editMessage,
+        deleteMessage,
         startDirectChat,
         createGroup,
         addMembersToGroup,
+        renameGroup,
+        removeGroupMember,
         deleteConversation,
       }}
     >

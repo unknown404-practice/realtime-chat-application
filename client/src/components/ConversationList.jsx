@@ -25,8 +25,12 @@ function formatShortTime(iso) {
 
 export function getConversationDisplay(conv, currentUserId, onlineUserIds) {
   if (conv.type === 'group') {
-    const otherMembers = (conv.members || []).filter((m) => String(m._id) !== String(currentUserId));
-    const onlineCount = otherMembers.filter((m) => onlineUserIds.has(String(m._id))).length;
+    const otherMembers = (conv.members || []).filter(
+      (m) => String(m?._id || m) !== String(currentUserId)
+    );
+    const onlineCount = otherMembers.filter((m) =>
+      onlineUserIds.has(String(m?._id || m))
+    ).length;
     return {
       title: conv.name || 'Group Chat',
       isGroup: true,
@@ -35,11 +39,11 @@ export function getConversationDisplay(conv, currentUserId, onlineUserIds) {
       avatarColor: '#C8B7FF',
     };
   }
-  const other = (conv.members || []).find((m) => String(m._id) !== String(currentUserId));
+  const other = (conv.members || []).find((m) => String(m?._id || m) !== String(currentUserId));
   return {
     title: other?.name || 'Direct Chat',
     isGroup: false,
-    isOnline: other ? onlineUserIds.has(String(other._id)) : false,
+    isOnline: other ? onlineUserIds.has(String(other?._id || other)) : false,
     onlineCount: 0,
     avatarColor: other?.avatarColor || '#DFFF00',
   };
